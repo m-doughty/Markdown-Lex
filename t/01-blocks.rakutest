@@ -1,0 +1,279 @@
+use Test;
+use lib 'lib';
+use Markdown::Lex;
+
+plan 23;
+
+#| The plain text of a block's inlines, which is all these tests care about.
+sub btext($block --> Str) { $block.inlines.map(*.text).join }
+
+#| The class names of a parse, minus the module prefix.
+sub kinds($md) { parse($md).map({ .^name.subst('Markdown::Lex::', '') }).List }
+
+subtest 'empty and degenerate input' => {
+	plan 8;
+	is-deeply parse(Str), (), 'undefined Str gives the empty List';
+	is-deeply parse(''), (), 'empty string gives the empty List';
+	is-deeply parse("\n"), (), 'a lone newline gives the empty List';
+	is-deeply parse("\n\n\n"), (), 'nothing but blank lines gives the empty List';
+	is-deeply parse('   '), (), 'spaces only gives the empty List';
+	is-deeply parse("\t\t"), (), 'tabs only gives the empty List';
+	is-deeply parse("  \n \t \n  "), (), 'mixed whitespace lines give the empty List';
+	isa-ok parse(Str), List, 'the empty result is still a List';
+};
+
+subtest 'the returned List is immutable' => {
+	plan 3;
+	my @blocks = parse("hello **world**");
+	isa-ok parse("hello"), List, 'parse returns a List';
+	dies-ok { parse("a")[0] = 'x' }, 'the block List cannot be assigned into';
+	dies-ok { @blocks[0].inlines[0] = 'x' }, 'the inline List cannot be assigned into';
+};
+
+subtest 'every block is a Block' => {
+	plan 6;
+	my $md = "# h\n\npara\n\n```\nc\n```\n\n- b\n\n> q\n\n---\n";
+	my @blocks = parse($md);
+	is @blocks.elems, 6, 'six blocks';
+	ok @blocks.all ~~ Markdown::Lex::Block, 'all of them are Markdown::Lex::Block';
+	is-deeply kinds($md),
+		<Heading Para CodeFence Bullet Quote Rule>.List,
+		'one of each, in source order';
+	ok Markdown::Lex::Heading ~~ Markdown::Lex::Block, 'Heading isa Block';
+	ok Markdown::Lex::Rule ~~ Markdown::Lex::Block, 'Rule isa Block';
+	nok Markdown::Lex::Span ~~ Markdown::Lex::Block, 'Span is not a Block';
+};
+
+subtest 'ATX headings, levels one to six' => {
+	plan 7;
+	for 1 .. 6 -> $level {
+		my $block = parse('#' x $level ~ " Title").head;
+		is-deeply ($block.^name, $block.level, btext($block)),
+			('Markdown::Lex::Heading', $level, 'Title'),
+			"$level hashes is an H$level";
+	}
+	is-deeply kinds('#' x 7 ~ ' Title'), ('Para',), 'seven hashes is a paragraph';
+};
+
+subtest 'heading edge cases' => {
+	plan 9;
+	is btext(parse('# Title').head), 'Title', 'one space after the hashes';
+	is btext(parse('#     Title').head), 'Title', 'several spaces are trimmed';
+	is btext(parse("#\tTitle").head), 'Title', 'a tab separator works too';
+	is btext(parse('# Title   ').head), 'Title', 'trailing space is trimmed';
+	is-deeply kinds('#hashtag'), ('Para',), 'no space means no heading';
+	is parse('#').head.level, 1, 'a lone hash is an empty H1';
+	is-deeply parse('#').head.inlines, (), 'an empty heading has no inlines';
+	is btext(parse('   ### Indented').head), 'Indented',
+		'leading indentation does not stop a heading';
+	is parse('   ### Indented').head.level, 3, 'and the level survives it';
+};
+
+subtest 'ATX closing sequences' => {
+	plan 5;
+	is btext(parse('## Title ##').head), 'Title', 'a closing run is stripped';
+	is btext(parse('## Title #########').head), 'Title', 'however long it is';
+	is btext(parse('## Title ##   ').head), 'Title', 'with trailing space';
+	is btext(parse('## ##').head), '', 'a heading that is only a closing run is empty';
+	is btext(parse('## Title#').head), 'Title#',
+		'a hash with no space before it is part of the text';
+};
+
+subtest 'headings interrupt everything' => {
+	plan 3;
+	is-deeply kinds("para text\n# Heading\nmore text"),
+		<Para Heading Para>.List, 'a heading splits a paragraph in two';
+	is-deeply kinds("- bullet\n# Heading"),
+		<Bullet Heading>.List, 'and ends a bullet';
+	is-deeply kinds("> quote\n# Heading"),
+		<Quote Heading>.List, 'and ends a quote';
+};
+
+subtest 'paragraphs' => {
+	plan 6;
+	is-deeply kinds('just some text'), ('Para',), 'one line, one paragraph';
+	is btext(parse("line one\nline two").head), 'line one line two',
+		'a soft break becomes a single space';
+	is btext(parse("  line one  \n  line two  ").head), 'line one line two',
+		'each line is trimmed before joining';
+	is-deeply kinds("one\n\ntwo"), <Para Para>.List, 'a blank line separates';
+	is-deeply kinds("one\n\n\n\n\ntwo"), <Para Para>.List, 'so do five of them';
+	is btext(parse("a\nb\nc\nd\ne").head), 'a b c d e', 'five lines, one paragraph';
+};
+
+subtest 'bullets: the three unordered markers' => {
+	plan 6;
+	for <- * +> -> $marker {
+		my $block = parse("$marker item").head;
+		is-deeply ($block.^name, $block.marker, btext($block)),
+			('Markdown::Lex::Bullet', $marker, 'item'),
+			"'$marker' is a bullet marker";
+	}
+	is-deeply kinds('-item'), ('Para',), 'no space, no bullet';
+	is-deeply kinds('*item*'), ('Para',), 'and *emphasis* at line start is not one';
+	is-deeply kinds('+item'), ('Para',), 'nor is a bare plus';
+};
+
+subtest 'bullets: ordinals keep their marker verbatim' => {
+	plan 6;
+	is parse('1. first').head.marker, '1.', 'a dotted ordinal';
+	is parse('2) second').head.marker, '2)', 'a parenthesised ordinal';
+	is parse('17. seventeen').head.marker, '17.', 'multi-digit';
+	is parse('0. zero').head.marker, '0.', 'zero';
+	is btext(parse('99) text').head), 'text', 'the text is what follows';
+	is-deeply kinds('a) not a bullet'), ('Para',), 'letters are not ordinals';
+};
+
+subtest 'bullets: depth is indentation over two' => {
+	plan 8;
+	is parse('- top').head.depth, 0, 'no indent is depth 0';
+	is parse(' - one space').head.depth, 0, 'one space is still depth 0';
+	is parse('  - two spaces').head.depth, 1, 'two spaces is depth 1';
+	is parse('   - three spaces').head.depth, 1, 'three floors to depth 1';
+	is parse('    - four spaces').head.depth, 2, 'four spaces is depth 2';
+	is parse('          - ten spaces').head.depth, 5, 'ten spaces is depth 5';
+	is parse("\t- tabbed").head.depth, 2, 'a tab is a four-column stop';
+	is parse(' ' x 40 ~ '- deep').head.depth, 20, 'forty spaces is depth 20';
+};
+
+subtest 'bullets: content, continuation and emptiness' => {
+	plan 6;
+	is-deeply parse('- ').head.inlines, (), 'a marker with nothing after it';
+	is-deeply parse('-').head.inlines, (), 'a bare marker on its own line';
+	is-deeply parse('1.').head.inlines, (), 'a bare ordinal too';
+	is btext(parse("- wrapped item\n  continued here").head),
+		'wrapped item continued here', 'a following plain line continues the bullet';
+	is-deeply kinds("- one\n- two\n- three"),
+		<Bullet Bullet Bullet>.List, 'consecutive bullets stay separate';
+	is-deeply kinds("- one\n\n- two"),
+		<Bullet Bullet>.List, 'a blank line between bullets changes nothing';
+};
+
+subtest 'bullets interrupt paragraphs' => {
+	plan 2;
+	is-deeply kinds("some text\n- bullet"),
+		<Para Bullet>.List, 'a bullet ends the paragraph above it';
+	is-deeply kinds("- bullet\n\nsome text"),
+		<Bullet Para>.List, 'and a blank line ends the bullet';
+};
+
+subtest 'quotes' => {
+	plan 8;
+	is btext(parse('> quoted').head), 'quoted', 'a quote with the usual space';
+	is btext(parse('>quoted').head), 'quoted', 'a quote without one';
+	is-deeply kinds('> quoted'), ('Quote',), 'and it is a Quote';
+	is-deeply parse('>').head.inlines, (), 'a bare marker quotes nothing';
+	is-deeply parse('> ').head.inlines, (), 'nor does a marker and a space';
+	is btext(parse("> one\n> two\n> three").head), 'one two three',
+		'consecutive quote lines merge into one Quote';
+	is-deeply kinds("> one\n> two"), ('Quote',), 'really just the one';
+	is-deeply kinds("> one\n\n> two"),
+		<Quote Quote>.List, 'a blank line splits them';
+};
+
+subtest 'quotes do not take lazy continuation' => {
+	plan 3;
+	is-deeply kinds("> quoted\nplain"),
+		<Quote Para>.List, 'a plain line ends the quote';
+	is btext(parse("> quoted\nplain")[0]), 'quoted', 'the quote keeps its own text';
+	is btext(parse("> quoted\nplain")[1]), 'plain', 'the plain line stands alone';
+};
+
+subtest 'nested quote markers stay literal' => {
+	plan 2;
+	is btext(parse('>> deeper').head), '> deeper',
+		'only one level of marker is consumed';
+	is btext(parse('> > deeper').head), '> deeper', 'spaced the same way';
+};
+
+subtest 'thematic breaks' => {
+	plan 9;
+	for '---', '***', '___', '- - -', '* * *', '_ _ _', '----------', '***** ' -> $md {
+		is-deeply kinds($md), ('Rule',), "'$md' is a rule";
+	}
+	is-deeply parse('---').head.gist, '[rule]', 'and its gist says so';
+};
+
+subtest 'things that look like rules but are not' => {
+	plan 6;
+	is-deeply kinds('--'), ('Para',), 'two dashes is not enough';
+	is-deeply kinds('**'), ('Para',), 'nor two asterisks';
+	is-deeply kinds('-*-'), ('Para',), 'the characters have to match';
+	is-deeply kinds('--- text'), ('Para',), 'nothing else may share the line';
+	is-deeply kinds('+++'), ('Para',), 'plus is a bullet marker, not a rule one';
+	is-deeply kinds('===='), ('Para',),
+		'setext underlines are out of scope, so this is text';
+};
+
+subtest 'rules beat bullets where they collide' => {
+	plan 4;
+	is-deeply kinds('- - -'), ('Rule',), 'a spaced dash run is a rule, not a bullet';
+	is-deeply kinds('* * *'), ('Rule',), 'and so is the asterisk form';
+	is-deeply kinds('- - - -'), ('Rule',), 'four of them too';
+	is-deeply kinds('- a - b'), ('Bullet',), 'but text between makes it a bullet';
+};
+
+subtest 'a document with one of everything' => {
+	plan 4;
+	my $md = q:to/END/;
+		# Release notes
+
+		Two things changed today, both of them small.
+
+		- the **first** thing
+		- the *second* thing
+
+		> and someone said something about it
+
+		```raku
+		say 'hello';
+		```
+
+		---
+
+		1. numbered
+		2. also numbered
+		END
+	my @blocks = parse($md);
+	is-deeply kinds($md),
+		<Heading Para Bullet Bullet Quote CodeFence Rule Bullet Bullet>.List,
+		'every block lands where it should';
+	is @blocks[0].level, 1, 'the heading is an H1';
+	is @blocks[5].lang, 'raku', 'the fence knows its language';
+	is @blocks[7].marker, '1.', 'the ordinal survived';
+};
+
+subtest 'gists' => {
+	plan 6;
+	is parse('# Title').head.gist, '[h1] Title', 'heading gist';
+	is parse('text').head.gist, '[para] text', 'paragraph gist';
+	is parse('- item').head.gist, '[bullet d0 -] item', 'bullet gist';
+	is parse('  1. item').head.gist, '[bullet d1 1.] item', 'bullet gist with depth';
+	is parse('> quoted').head.gist, '[quote] quoted', 'quote gist';
+	like parse('x' x 200).head.gist, / '…' $ /, 'a long gist is elided';
+};
+
+subtest 'blocks are immutable' => {
+	plan 4;
+	my $heading = parse('# Title').head;
+	dies-ok { $heading.level = 2 }, 'level has no writer';
+	dies-ok { parse('- x').head.marker = '*' }, 'marker has no writer';
+	dies-ok { parse('- x').head.depth = 3 }, 'depth has no writer';
+	dies-ok { parse("```\nx\n```").head.closed = False }, 'closed has no writer';
+};
+
+subtest 'the block constructors defend their own invariants' => {
+	plan 8;
+	lives-ok { Markdown::Lex::Heading.new(level => 1) }, 'level 1 is fine';
+	lives-ok { Markdown::Lex::Heading.new(level => 6) }, 'and so is level 6';
+	dies-ok { Markdown::Lex::Heading.new(level => 0) }, 'level 0 is not';
+	dies-ok { Markdown::Lex::Heading.new(level => 7) }, 'nor is level 7';
+	dies-ok { Markdown::Lex::Heading.new }, 'and a heading needs a level at all';
+	dies-ok { Markdown::Lex::Bullet.new(depth => -1, marker => '-') },
+		'a bullet cannot be at negative depth';
+	dies-ok { Markdown::Lex::Bullet.new }, 'and needs a marker';
+	dies-ok { Markdown::Lex::CodeFence.new(lines => ()) },
+		'a fence must say whether it is closed';
+};
+
+done-testing;

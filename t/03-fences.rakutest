@@ -1,0 +1,192 @@
+use Test;
+use lib 'lib';
+use Markdown::Lex;
+
+plan 16;
+
+sub fence($md) { parse($md).head }
+
+subtest 'the basic fence' => {
+	plan 5;
+	my $block = fence("```\ncode here\n```");
+	isa-ok $block, Markdown::Lex::CodeFence, 'a fence is a CodeFence';
+	is-deeply $block.lines, ('code here',), 'one content line';
+	ok $block.closed, 'and it is closed';
+	nok $block.lang.defined, 'with no language';
+	is-deeply parse("```\na\n```").map({ .^name }).List,
+		('Markdown::Lex::CodeFence',), 'and it is the only block';
+};
+
+subtest 'info strings' => {
+	plan 7;
+	is fence("```raku\nx\n```").lang, 'raku', 'a language directly after the fence';
+	is fence("``` raku\nx\n```").lang, 'raku', 'with a space before it';
+	is fence("```   raku   \nx\n```").lang, 'raku', 'and space all around it';
+	is fence("```raku title=demo\nx\n```").lang, 'raku',
+		'only the first word is the language';
+	is fence("~~~python\nx\n~~~").lang, 'python', 'tilde fences carry one too';
+	nok fence("```\nx\n```").lang.defined, 'no info string means undefined lang';
+	nok fence("```   \nx\n```").lang.defined, 'whitespace-only info too';
+};
+
+subtest 'tilde fences' => {
+	plan 4;
+	my $block = fence("~~~\ncode\n~~~");
+	isa-ok $block, Markdown::Lex::CodeFence, 'three tildes open a fence';
+	is-deeply $block.lines, ('code',), 'with the expected content';
+	ok $block.closed, 'and close on tildes';
+	is-deeply fence("~~~\na\n```\nb\n~~~").lines, ('a', '```', 'b'),
+		'backticks inside a tilde fence are content';
+};
+
+subtest 'fence lengths' => {
+	plan 6;
+	is-deeply parse("``\nnot a fence\n``").map({ .^name.subst('Markdown::Lex::', '') }).List,
+		('Para',), 'two backticks is not a fence';
+	is-deeply fence("````\nx\n````").lines, ('x',), 'four backticks';
+	is-deeply fence("``````\nx\n``````").lines, ('x',), 'six backticks';
+	is-deeply fence("```\nx\n``````").lines, ('x',),
+		'a longer closing fence closes a shorter one';
+	is-deeply fence("````\nx\n```\ny\n````").lines, ('x', '```', 'y'),
+		'a shorter closing fence does not';
+	is-deeply fence("~~\nnope\n~~").^name, 'Markdown::Lex::Para',
+		'two tildes is not a fence either';
+};
+
+subtest 'closing lines' => {
+	plan 5;
+	ok fence("```\nx\n```   ").closed, 'trailing space on the closer is fine';
+	ok fence("```\nx\n   ```").closed, 'so is leading indentation';
+	nok fence("```\nx\n``` trailing text").closed,
+		'but text after the closer means it is not one';
+	is-deeply fence("```\nx\n``` trailing text").lines, ('x', '``` trailing text'),
+		'and that line becomes content';
+	nok fence("```\nx\n~~~").closed, 'a fence never closes on the other character';
+};
+
+subtest 'unclosed fences, which is what streaming looks like' => {
+	plan 6;
+	nok fence("```").closed, 'a bare opening fence is an unclosed CodeFence';
+	is-deeply fence("```").lines, (), 'with no content yet';
+	nok fence("```raku").closed, 'the language arrives first';
+	is fence("```raku").lang, 'raku', 'and is already available';
+	is-deeply fence("```\nline one\nline two").lines, ('line one', 'line two'),
+		'content accumulates while the fence is open';
+	nok fence("```\nline one\nline two").closed, 'and it stays unclosed';
+};
+
+subtest 'content is verbatim' => {
+	plan 6;
+	is-deeply fence("```\n# not a heading\n```").lines, ('# not a heading',),
+		'headings inside are text';
+	is-deeply fence("```\n- not a bullet\n```").lines, ('- not a bullet',),
+		'bullets too';
+	is-deeply fence("```\n> not a quote\n```").lines, ('> not a quote',), 'and quotes';
+	is-deeply fence("```\n---\n```").lines, ('---',), 'and thematic breaks';
+	is-deeply fence("```\n**not bold** and `not code`\n```").lines,
+		('**not bold** and `not code`',), 'inline markup is never lexed';
+	is-deeply fence("```\n\tindented\tby\ttabs   \n```").lines,
+		("\tindented\tby\ttabs   ",), 'whitespace is preserved exactly';
+};
+
+subtest 'blank lines and empty fences' => {
+	plan 5;
+	is-deeply fence("```\n```").lines, (), 'an empty fence has no lines';
+	ok fence("```\n```").closed, 'and is closed';
+	is-deeply fence("```\n\n```").lines, ('',), 'one blank line is one empty line';
+	is-deeply fence("```\na\n\n\nb\n```").lines, ('a', '', '', 'b'),
+		'blank lines inside are content, not block separators';
+	is-deeply parse("```\na\n\nb\n```").elems, 1,
+		'so a blank line does not end the fence';
+};
+
+subtest 'indented fences dedent their content' => {
+	plan 4;
+	is-deeply fence("  ```\n  code\n  ```").lines, ('code',),
+		'two spaces of fence indent, two spaces off each line';
+	is-deeply fence("  ```\n      deeper\n  ```").lines, ('    deeper',),
+		'relative indentation inside is kept';
+	is-deeply fence("  ```\nflush\n  ```").lines, ('flush',),
+		'a line indented less than the fence keeps what it has';
+	is-deeply fence("```\n    four spaces\n```").lines, ('    four spaces',),
+		'an unindented fence strips nothing';
+};
+
+subtest 'a backtick in the info string is not a fence' => {
+	plan 3;
+	is parse('```inline``` in a sentence').head.^name, 'Markdown::Lex::Para',
+		'a triple-backtick code span stays a paragraph';
+	is-deeply parse('```inline``` in a sentence').head.inlines.map(*.code).List,
+		(True, False), 'and lexes as a code span plus text';
+	is fence("~~~ has ` backtick\nx\n~~~").lang, 'has',
+		'a tilde fence has no such restriction';
+};
+
+subtest 'fences interrupt and are interrupted' => {
+	plan 4;
+	is-deeply parse("text\n```\ncode\n```").map({ .^name.subst('Markdown::Lex::', '') }).List,
+		<Para CodeFence>.List, 'a fence ends the paragraph above it';
+	is-deeply parse("- bullet\n```\ncode\n```").map({ .^name.subst('Markdown::Lex::', '') }).List,
+		<Bullet CodeFence>.List, 'and a bullet';
+	is-deeply parse("```\ncode\n```\ntext").map({ .^name.subst('Markdown::Lex::', '') }).List,
+		<CodeFence Para>.List, 'text after the closer is a new paragraph';
+	is-deeply parse("```\na\n```\n```\nb\n```").map({ .lines }).List,
+		(('a',), ('b',)), 'two fences in a row stay separate';
+};
+
+subtest 'the trailing newline is a terminator, not a line' => {
+	plan 4;
+	is-deeply fence("```\ncode\n```\n").lines, ('code',),
+		'a closed fence, document ending in a newline';
+	is-deeply fence("```\ncode\n").lines, ('code',),
+		'an unclosed fence, document ending in a newline';
+	is-deeply fence("```\ncode").lines, ('code',),
+		'an unclosed fence, document ending mid-line';
+	is-deeply fence("```\ncode\n\n").lines, ('code', ''),
+		'but a real blank line at the end is content';
+};
+
+subtest 'CodeFence attributes' => {
+	plan 5;
+	my $block = fence("```raku\nsay 1;\nsay 2;\n```");
+	isa-ok $block.lines, List, 'lines is a List';
+	is $block.lines.elems, 2, 'with one element per line';
+	ok $block.lines.all ~~ Str, 'each of them a Str';
+	is $block.lang, 'raku', 'lang is a Str';
+	dies-ok { $block.lines[0] = 'x' }, 'and the lines cannot be modified';
+};
+
+subtest 'fence gists' => {
+	plan 4;
+	is fence("```\na\n```").gist, '[code lines=1]', 'plain';
+	is fence("```raku\na\nb\n```").gist, '[code lang=raku lines=2]', 'with a language';
+	is fence("```\na").gist, '[code lines=1 unclosed]', 'unclosed says so';
+	is fence("```").gist, '[code lines=0 unclosed]', 'and empty says that too';
+};
+
+subtest 'a fence growing one line at a time' => {
+	plan 4;
+	my @stages =
+		"```raku",
+		"```raku\n",
+		"```raku\nsay 'hi';",
+		"```raku\nsay 'hi';\n```";
+	my @blocks = @stages.map({ parse($_).head });
+	ok @blocks.all ~~ Markdown::Lex::CodeFence, 'every stage is a CodeFence';
+	is-deeply @blocks.map(*.lang).List, ('raku' xx 4).List, 'the language is stable';
+	is-deeply @blocks.map(*.lines.elems).List, (0, 0, 1, 1),
+		'content appears as it arrives';
+	is-deeply @blocks.map(*.closed).List, (False, False, False, True),
+		'and closed flips exactly once, at the end';
+};
+
+subtest 'pathological fence input' => {
+	plan 4;
+	lives-ok { parse('`' x 500) }, 'five hundred backticks on one line';
+	lives-ok { parse("```\n" ~ ("`" x 500 ~ "\n") x 20) }, 'and inside a fence';
+	is parse("```\n" ~ ("x\n" x 2000) ~ "```").head.lines.elems, 2000,
+		'a two thousand line fence';
+	is parse(("```\na\n```\n" x 300)).elems, 300, 'three hundred fences';
+};
+
+done-testing;

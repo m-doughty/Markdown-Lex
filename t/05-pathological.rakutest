@@ -1,0 +1,232 @@
+use Test;
+use lib 'lib';
+use Markdown::Lex;
+
+plan 18;
+
+#| Seconds spent lexing, for the guards against a quadratic regression. The
+#| bounds below are generous by two orders of magnitude: they are there to catch
+#| an algorithmic mistake, not to benchmark the machine.
+sub timed(&code --> Numeric) {
+	my $start = now;
+	&code();
+	now - $start;
+}
+
+sub text-of($block --> Str) { $block.inlines.map(*.text).join }
+
+subtest 'emoji survive everywhere' => {
+	plan 9;
+	my $family = "👨‍👩‍👧‍👦";   # a ZWJ sequence: one grapheme, seven codepoints
+	my $flag = "🇬🇧";                # a regional indicator pair
+	is $family.chars, 1, 'the fixture really is one grapheme';
+	is text-of(parse("# $family")[0]), $family, 'in a heading';
+	is text-of(parse("- $family")[0]), $family, 'in a bullet';
+	is text-of(parse("> $family")[0]), $family, 'in a quote';
+	is text-of(parse("**$family**")[0]), $family, 'in bold';
+	ok parse("**$family**")[0].inlines.head.bold, 'and the bold flag is set';
+	is text-of(parse("`$family`")[0]), $family, 'in a code span';
+	is parse("[$family](u)")[0].inlines.head.text, $family, 'as a link label';
+	is text-of(parse("$flag and 👍🏽 and 😀")[0]), "$flag and 👍🏽 and 😀",
+		'flags, skin tones and plain emoji in one paragraph';
+};
+
+subtest 'a grapheme is never split by emphasis' => {
+	plan 4;
+	my $family = "👨‍👩‍👧‍👦";
+	is-deeply parse("*$family*")[0].inlines.map({ (.text, .italic) }).List,
+		(($family, True),), 'one italic span, one grapheme';
+	is parse("a*$family*b")[0].inlines.elems, 3, 'intraword emphasis around an emoji';
+	is text-of(parse("$family**bold**$family")[0]), "{$family}bold$family",
+		'emoji either side of a bold run';
+	is parse("*😀*")[0].inlines.head.text.chars, 1, 'still one character afterwards';
+};
+
+subtest 'CJK text' => {
+	plan 6;
+	is text-of(parse('# 中文标题')[0]), '中文标题', 'a Chinese heading';
+	is text-of(parse('**粗体**文字')[0]), '粗体文字', 'bold Chinese';
+	ok parse('**粗体**文字')[0].inlines.head.bold, 'with the flag set';
+	is text-of(parse('日本語のテキストと**強調**')[0]), '日本語のテキストと強調',
+		'Japanese with emphasis';
+	is text-of(parse('한국어 **텍스트**')[0]), '한국어 텍스트', 'Korean with emphasis';
+	is text-of(parse('中_文_字')[0]), '中_文_字',
+		'the intraword underscore rule treats CJK as letters';
+};
+
+subtest 'combining characters and right-to-left text' => {
+	plan 5;
+	my $combined = "e\c[COMBINING ACUTE ACCENT]";
+	is $combined.chars, 1, 'the fixture really is one grapheme';
+	is text-of(parse("*$combined*")[0]), $combined, 'italicised on its own';
+	is text-of(parse("caf{$combined} au lait")[0]), "caf{$combined} au lait",
+		'in the middle of a word';
+	is text-of(parse('مرحبا **بالعالم**')[0]), 'مرحبا بالعالم', 'Arabic with emphasis';
+	is text-of(parse('שלום *עולם*')[0]), 'שלום עולם', 'Hebrew with emphasis';
+};
+
+subtest 'control characters and other unwelcome bytes' => {
+	plan 4;
+	lives-ok { parse("a\0b") }, 'a NUL in the middle of a paragraph';
+	is text-of(parse("a\0b")[0]), "a\0b", 'and it is passed straight through';
+	is text-of(parse("\e[31mred\e[0m")[0]), "\e[31mred\e[0m",
+		'escape sequences are just text';
+	lives-ok { parse("\x[FEFF]# heading") }, 'a byte order mark does not explode';
+};
+
+subtest 'very long lines' => {
+	plan 5;
+	my $long = 'word ' x 20_000;
+	my $elapsed = timed { parse($long) };
+	ok $elapsed < 20, "a 100k character paragraph lexed in {$elapsed.round(0.01)}s";
+	is parse($long).elems, 1, 'and it is one block';
+	is parse($long).head.inlines.elems, 1, 'holding one span';
+	is parse($long).head.inlines.head.text.chars, $long.trim.chars, 'of the full length';
+	ok timed({ parse('**bold** ' x 10_000) }) < 20, 'ten thousand bold runs on one line';
+};
+
+subtest 'very long documents' => {
+	plan 3;
+	my $doc = "# Section\n\nSome text.\n\n- a bullet\n\n> a quote\n\n" x 1_000;
+	my $elapsed = timed { parse($doc) };
+	ok $elapsed < 30, "a 4000 block document lexed in {$elapsed.round(0.01)}s";
+	is parse($doc).elems, 4_000, 'with every block accounted for';
+	is parse("line\n" x 10_000).elems, 1,
+		'ten thousand soft-wrapped lines are one paragraph';
+};
+
+subtest 'deep bullet nesting' => {
+	plan 4;
+	my $doc = (0 .. 30).map({ ' ' x (2 * $_) ~ "- level $_" }).join("\n");
+	my @blocks = parse($doc);
+	is @blocks.elems, 31, 'thirty-one bullets';
+	is-deeply @blocks.map(*.depth).List, (0 .. 30).List, 'each one level deeper';
+	is text-of(@blocks[30]), 'level 30', 'and the deepest one kept its text';
+	is parse(' ' x 2000 ~ '- very deep').head.depth, 1000, 'a thousand levels deep';
+};
+
+subtest 'delimiter storms' => {
+	plan 7;
+	for '*' x 5_000, '_' x 5_000, '`' x 5_000, '[' x 5_000, ']' x 5_000,
+			'(' x 5_000, ')' x 5_000 -> $storm {
+		my $elapsed = timed { parse($storm) };
+		ok $elapsed < 10,
+			"five thousand '{$storm.substr(0, 1)}' lexed in {$elapsed.round(0.01)}s";
+	}
+};
+
+subtest 'mixed delimiter storms' => {
+	plan 5;
+	ok timed({ parse('*_`[(' x 1_000) }) < 10, 'one of everything, a thousand times';
+	ok timed({ parse('[a](b' x 1_000) }) < 10, 'a thousand half-finished links';
+	ok timed({ parse('**a ' x 2_500) }) < 10, 'two and a half thousand dangling openers';
+	ok timed({ parse('`a ' x 2_500) }) < 10, 'and dangling code spans';
+	ok timed({ parse(('*a ' x 500) ~ ' b*' x 500) }) < 10,
+		'five hundred nested emphasis pairs';
+};
+
+subtest 'deeply nested brackets and parens' => {
+	plan 4;
+	ok timed({ parse('[' x 2_000 ~ ']' x 2_000) }) < 10, 'two thousand nested brackets';
+	ok timed({ parse('(' x 2_000 ~ ')' x 2_000) }) < 10, 'and parens';
+	is parse('[' x 100 ~ 'x' ~ ']' x 100).head.inlines.elems, 1,
+		'unmatchable nesting is one literal span';
+	is parse('[[[x]]](u)').head.inlines.head.link, 'u',
+		'but a real link with nested brackets still works';
+};
+
+subtest 'pathological fences' => {
+	plan 4;
+	ok timed({ parse("```\n" ~ ("x" x 200 ~ "\n") x 2_000) }) < 20,
+		'a two thousand line unclosed fence';
+	nok parse("```\n" ~ ("x\n" x 100)).head.closed, 'which is reported unclosed';
+	is parse("```\n" x 500).elems, 250, 'five hundred fence lines pair up';
+	ok timed({ parse('`' x 1_000 ~ 'x' ~ '`' x 1_000) }) < 10,
+		'a thousand backticks either side of one character';
+};
+
+subtest 'ambiguous rule and bullet lines' => {
+	plan 11;
+	my %cases =
+		'---'       => 'Rule',
+		'- - -'     => 'Rule',
+		'-  -  -'   => 'Rule',
+		'***'       => 'Rule',
+		'* * *'     => 'Rule',
+		'___'       => 'Rule',
+		'-- -'      => 'Rule',
+		'- -'       => 'Bullet',
+		'- - - text'=> 'Bullet',
+		'-_-'       => 'Para',
+		'*-*'       => 'Para';
+	for %cases.sort -> $case {
+		is parse($case.key).head.^name.subst('Markdown::Lex::', ''), $case.value,
+			"'{$case.key}' is a {$case.value}";
+	}
+};
+
+subtest 'ambiguous heading and fence lines' => {
+	plan 6;
+	is parse('#').head.^name, 'Markdown::Lex::Heading', 'a lone hash';
+	is parse('# #').head.^name, 'Markdown::Lex::Heading', 'a hash and a hash';
+	is parse('##########').head.^name, 'Markdown::Lex::Para', 'ten hashes';
+	is parse('``').head.^name, 'Markdown::Lex::Para', 'two backticks';
+	is parse('```').head.^name, 'Markdown::Lex::CodeFence', 'three of them';
+	is parse('~~').head.^name, 'Markdown::Lex::Para', 'two tildes';
+};
+
+subtest 'markdown that means nothing to this module' => {
+	plan 6;
+	is text-of(parse('| a | b |')[0]), '| a | b |', 'a table row is literal';
+	is text-of(parse('<div>html</div>')[0]), '<div>html</div>', 'so is HTML';
+	is text-of(parse('<https://example.com>')[0]), '<https://example.com>',
+		'and an autolink';
+	is text-of(parse('~~strikethrough~~')[0]), '~~strikethrough~~',
+		'and strikethrough';
+	is text-of(parse('[ref][1]')[0]), '[ref][1]', 'and a reference link';
+	is text-of(parse('a \* b')[0]), 'a \* b', 'and a backslash escape';
+};
+
+subtest 'a heading, a bullet and a quote made entirely of markup' => {
+	plan 6;
+	is text-of(parse('# **`*`**')[0]), '*', 'nested markup in a heading';
+	is text-of(parse('- **`*`**')[0]), '*', 'and in a bullet';
+	is text-of(parse('> **`*`**')[0]), '*', 'and in a quote';
+	my $span = parse('# **`*`**')[0].inlines.head;
+	ok $span.bold, 'the surviving span is bold';
+	ok $span.code, 'and code';
+	nok $span.link.defined, 'and not a link';
+};
+
+subtest 'every prefix of a pathological line still parses' => {
+	plan 2;
+	my $line = '*_`[(**a**)]`_* ```x``` [y](z) **[w](v)** _q_ `**r**`';
+	my @bad;
+	for 0 .. $line.chars -> $n {
+		my $blocks = try parse($line.substr(0, $n));
+		@bad.push: $n unless $blocks.defined && $blocks ~~ List;
+	}
+	is-deeply @bad, [], 'no prefix of a markup-only line fails';
+	ok parse($line).head.inlines.map(*.text.chars).all > 0,
+		'and the complete line has no empty spans';
+};
+
+subtest 'the whole suite of storms, one document' => {
+	plan 2;
+	my $doc = join "\n\n",
+		'*' x 500,
+		'#' x 500,
+		'`' x 500,
+		'[' x 500,
+		'>' x 500,
+		'-' x 500,
+		'~' x 500,
+		'_' x 500,
+		('a' x 5_000),
+		"```\n" ~ ('`' x 500);
+	my $elapsed = timed { parse($doc) };
+	ok $elapsed < 20, "the lot lexed in {$elapsed.round(0.01)}s";
+	ok parse($doc).elems > 0, 'and produced blocks rather than an exception';
+};
+
+done-testing;

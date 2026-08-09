@@ -1,0 +1,236 @@
+use Test;
+use lib 'lib';
+use Markdown::Lex;
+
+plan 14;
+
+#| A document that uses every construct this module knows, plus several it does
+#| not, and ends mid-construct the way a half-arrived stream does.
+my $TORTURE = q:to/END/;
+	# Release **notes** for `v2`
+
+	Some *text* with `code`, a [link](http://example.com) and a
+	soft line break that carries **bold across** it.
+
+	```raku
+	# not a heading
+	say "```" ~ '**not bold**';
+	```
+
+	- bullet **one**
+	  continued _italic_
+	  - nested `tick`
+	1. ordered
+	2) also ordered
+
+	> quote **bold** and [link](x)
+	> more quote
+	>> deeper
+
+	- - -
+	***
+
+	## Closing ##
+
+	Trailing **unclosed and `open and [half](
+	END
+
+#| Everything the document put on the screen or into a link, in order: span
+#| text, link destinations, bullet markers, fence languages and fence lines.
+sub rendered($md --> Str) {
+	my @out;
+	for parse($md) -> $block {
+		@out.push: $block.marker if $block ~~ Markdown::Lex::Bullet;
+		if $block ~~ Markdown::Lex::CodeFence {
+			@out.push: $block.lang // '';
+			@out.append: $block.lines;
+		}
+		else {
+			for ($block ~~ Markdown::Lex::Rule ?? () !! $block.inlines) -> $span {
+				@out.push: $span.text;
+				@out.push: $span.link if $span.link.defined;
+			}
+		}
+	}
+	@out.join(' ');
+}
+
+#| The alphanumeric runs of a string, which is what "nothing was dropped" means.
+sub words(Str $s) { $s.comb(/ <+:L +:N>+ /).List }
+
+#| Every structural promise the module makes, checked on one parse.
+sub invariants(@blocks --> Str) {
+	for @blocks -> $block {
+		return 'not a Block: ' ~ $block.^name unless $block ~~ Markdown::Lex::Block;
+		if $block ~~ Markdown::Lex::CodeFence {
+			return 'fence line is not a Str' unless $block.lines.all ~~ Str;
+			return 'fence lang is not a Str'
+				unless !$block.lang.defined || $block.lang ~~ Str;
+			return 'closed is not a Bool' unless $block.closed ~~ Bool;
+			next;
+		}
+		next if $block ~~ Markdown::Lex::Rule;
+		return 'bad heading level: ' ~ $block.level
+			if $block ~~ Markdown::Lex::Heading && !(1 <= $block.level <= 6);
+		return 'bad bullet depth' if $block ~~ Markdown::Lex::Bullet && $block.depth < 0;
+		return 'bullet marker missing'
+			if $block ~~ Markdown::Lex::Bullet && $block.marker eq '';
+		for $block.inlines -> $span {
+			return 'not a Span: ' ~ $span.^name unless $span ~~ Markdown::Lex::Span;
+			return 'empty span text' if $span.text eq '';
+		}
+	}
+	'ok';
+}
+
+subtest 'every prefix of the torture document parses' => {
+	plan 3;
+	my @failures;
+	my @bad-shape;
+	for 0 .. $TORTURE.chars -> $n {
+		my $prefix = $TORTURE.substr(0, $n);
+		my $blocks = try parse($prefix);
+		unless $blocks.defined && $blocks ~~ List {
+			@failures.push: $n;
+			next;
+		}
+		my $why = invariants($blocks.List);
+		@bad-shape.push: "$n: $why" unless $why eq 'ok';
+	}
+	is @failures.elems, 0, "all {$TORTURE.chars + 1} prefixes returned a List";
+	is-deeply @bad-shape, [], 'and every one of them satisfies the invariants';
+	ok $TORTURE.chars > 400, 'the torture document is actually substantial';
+};
+
+subtest 'no prefix ever drops a word' => {
+	plan 1;
+	my @lost;
+	for 0 .. $TORTURE.chars -> $n {
+		my $prefix = $TORTURE.substr(0, $n);
+		@lost.push: $n unless words(rendered($prefix)) eqv words($prefix);
+	}
+	is-deeply @lost, [], 'the alphanumerics that went in all came back out';
+};
+
+subtest 'streaming in chunks, not characters' => {
+	plan 2;
+	my $accumulated = '';
+	my @counts;
+	for $TORTURE.comb(7) -> $chunk {
+		$accumulated ~= $chunk;
+		my @blocks = parse($accumulated);
+		@counts.push: @blocks.elems;
+	}
+	ok @counts.elems > 20, 'the document arrived in a good few chunks';
+	is-deeply parse($accumulated).map(*.gist).List, parse($TORTURE).map(*.gist).List,
+		'and the reassembled document lexes identically to the original';
+};
+
+subtest 'a half-typed bold is literal, then becomes bold' => {
+	plan 5;
+	is parse('**bo').head.inlines.map(*.text).join, '**bo', 'literal while partial';
+	nok parse('**bo').head.inlines.head.bold, 'and not yet bold';
+	is parse('**bold*').head.inlines.map(*.text).join, '*bold',
+		'still partial with one closing character';
+	is parse('**bold**').head.inlines.head.text, 'bold', 'complete at last';
+	ok parse('**bold**').head.inlines.head.bold, 'and now bold';
+};
+
+subtest 'a half-typed link is literal, then becomes a link' => {
+	plan 6;
+	for '[', '[lab', '[label]', '[label](', '[label](htt' -> $partial {
+		is parse($partial).head.inlines.map(*.text).join, $partial,
+			"'$partial' is literal text";
+	}
+	is parse('[label](http://x)').head.inlines.head.link, 'http://x',
+		'and the closing paren makes it a link';
+};
+
+subtest 'a half-typed code span is literal, then becomes code' => {
+	plan 4;
+	nok parse('`unfinished').head.inlines.head.code, 'no code flag while partial';
+	is parse('`unfinished').head.inlines.head.text, '`unfinished',
+		'the backtick is still on screen';
+	ok parse('`finished`').head.inlines.head.code, 'the closer sets the flag';
+	is parse('`finished`').head.inlines.head.text, 'finished', 'and takes the backticks';
+};
+
+subtest 'a half-typed heading' => {
+	plan 4;
+	is parse('#').head.^name, 'Markdown::Lex::Heading', 'a lone hash is already a heading';
+	is parse('##').head.level, 2, 'two hashes, level two';
+	is parse('## T').head.inlines.head.text, 'T', 'and the text arrives after';
+	is parse('## Title').head.inlines.head.text, 'Title', 'one character at a time';
+};
+
+subtest 'a half-typed bullet' => {
+	plan 4;
+	is parse('-').head.^name, 'Markdown::Lex::Bullet', 'a bare dash is already a bullet';
+	is-deeply parse('-').head.inlines, (), 'with nothing in it';
+	is parse('- i').head.inlines.head.text, 'i', 'then a character';
+	is parse('- item').head.inlines.head.text, 'item', 'then the rest';
+};
+
+subtest 'CRLF line endings' => {
+	plan 5;
+	is-deeply parse("# a\r\n\r\nb").map(*.gist).List, parse("# a\n\nb").map(*.gist).List,
+		'a CRLF document lexes exactly like its LF twin';
+	is parse("line one\r\nline two").head.inlines.head.text, 'line one line two',
+		'CRLF soft breaks become spaces';
+	is-deeply parse("```\r\ncode\r\n```").head.lines, ('code',),
+		'and fences close across CRLF';
+	is parse("- a\r\n- b").elems, 2, 'two bullets, not one';
+	ok parse("# heading\r\n").head ~~ Markdown::Lex::Heading, 'a trailing CRLF is fine';
+};
+
+subtest 'lone carriage returns' => {
+	plan 4;
+	is-deeply parse("# a\r\rb").map(*.gist).List, parse("# a\n\nb").map(*.gist).List,
+		'an old-Mac document lexes like its LF twin';
+	is parse("a\rb").head.inlines.head.text, 'a b', 'a lone CR is a soft break';
+	is parse("- a\r- b").elems, 2, 'and separates block markers';
+	is-deeply parse("a\r\n\rb\r\n").map(*.gist).List, parse("a\n\nb\n").map(*.gist).List,
+		'mixed CR and CRLF in one document';
+};
+
+subtest 'a fence closing across a stream' => {
+	plan 4;
+	my @stages = "``", "```", "```\n", "```\nx\n```";
+	is parse("``").head.^name, 'Markdown::Lex::Para', 'two backticks is still a paragraph';
+	nok parse("```").head.closed, 'the third makes an unclosed fence';
+	nok parse("```\nx").head.closed, 'content does not close it';
+	ok parse("```\nx\n```").head.closed, 'the closing fence does';
+};
+
+subtest 'whitespace-only and degenerate streams' => {
+	plan 6;
+	is-deeply parse(Str), (), 'undefined';
+	is-deeply parse(''), (), 'empty';
+	is-deeply parse(' '), (), 'one space';
+	is-deeply parse("\r\n"), (), 'one CRLF';
+	is-deeply parse("\r"), (), 'one CR';
+	is-deeply parse("\n \r\n\t\r"), (), 'every kind of nothing at once';
+};
+
+subtest 'the last block of a stream is the one still being written' => {
+	plan 3;
+	my $doc = "# Done\n\nAlso done.\n\n- still ";
+	my @blocks = parse($doc);
+	is @blocks.elems, 3, 'three blocks';
+	is-deeply @blocks[0 .. 1].map(*.gist).List,
+		parse("# Done\n\nAlso done.").map(*.gist).List,
+		'the finished blocks are unaffected by what follows them';
+	is @blocks[2].^name, 'Markdown::Lex::Bullet', 'and the tail is the open bullet';
+};
+
+subtest 're-lexing is stable and cheap enough to do per token' => {
+	plan 2;
+	my $start = now;
+	parse($TORTURE.substr(0, $_)) for 0 .. $TORTURE.chars;
+	my $elapsed = now - $start;
+	ok $elapsed < 30, "re-lexing every prefix took {$elapsed.round(0.01)}s";
+	is-deeply parse($TORTURE).map(*.gist).List, parse($TORTURE).map(*.gist).List,
+		'and lexing the same text twice gives the same answer';
+};
+
+done-testing;

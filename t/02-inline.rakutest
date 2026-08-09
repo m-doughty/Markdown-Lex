@@ -1,0 +1,242 @@
+use Test;
+use lib 'lib';
+use Markdown::Lex;
+
+plan 20;
+
+#| One compact string per span: text, then flags, then any link destination.
+sub sig($md) {
+	parse($md).head.inlines.map({
+		.text
+			~ '|' ~ (.bold ?? 'b' !! '') ~ (.italic ?? 'i' !! '') ~ (.code ?? 'c' !! '')
+			~ (.link.defined ?? '->' ~ .link !! '')
+	}).List;
+}
+
+#| Everything a reader would see, with the markup taken out.
+sub visible($md --> Str) {
+	parse($md).map({ .inlines.map(*.text).join }).join("\n");
+}
+
+subtest 'plain text is one span' => {
+	plan 4;
+	is-deeply sig('hello world'), ('hello world|',), 'no markup, no work';
+	is-deeply sig('a'), ('a|',), 'one character';
+	is-deeply sig('  padded  '), ('padded|',), 'block-level trimming happened first';
+	is-deeply sig('punctuation: !?.,;()[]{}'), ('punctuation: !?.,;()[]{}|',),
+		'stray punctuation is just text';
+};
+
+subtest 'bold' => {
+	plan 6;
+	is-deeply sig('**bold**'), ('bold|b',), 'asterisks';
+	is-deeply sig('__bold__'), ('bold|b',), 'underscores';
+	is-deeply sig('a **b** c'), ('a |', 'b|b', ' c|'), 'in the middle of text';
+	is-deeply sig('**a** and **b**'), ('a|b', ' and |', 'b|b'), 'twice in one line';
+	is-deeply sig('a**b**c'), ('a|', 'b|b', 'c|'), 'asterisks work intraword';
+	is-deeply sig('**bold with spaces**'), ('bold with spaces|b',),
+		'spaces inside are fine';
+};
+
+subtest 'italic' => {
+	plan 6;
+	is-deeply sig('*italic*'), ('italic|i',), 'asterisk';
+	is-deeply sig('_italic_'), ('italic|i',), 'underscore';
+	is-deeply sig('a *b* c'), ('a |', 'b|i', ' c|'), 'in the middle of text';
+	is-deeply sig('foo*bar*baz'), ('foo|', 'bar|i', 'baz|'),
+		'a single asterisk works intraword';
+	is-deeply sig('*a* *b*'), ('a|i', ' |', 'b|i'), 'twice in one line';
+	is-deeply sig('*multi word italic*'), ('multi word italic|i',), 'several words';
+};
+
+subtest 'bold and italic together' => {
+	plan 6;
+	is-deeply sig('***both***'), ('both|bi',), 'three asterisks';
+	is-deeply sig('___both___'), ('both|bi',), 'three underscores';
+	is-deeply sig('**bold *and* italic**'),
+		('bold |b', 'and|bi', ' italic|b'), 'italic nested in bold';
+	is-deeply sig('*italic **and** bold*'),
+		('italic |i', 'and|bi', ' bold|i'), 'bold nested in italic';
+	is-deeply sig('**bold _and_ italic**'),
+		('bold |b', 'and|bi', ' italic|b'), 'mixed delimiter characters nest';
+	is-deeply sig('*foo**bar**baz*'),
+		('foo|i', 'bar|bi', 'baz|i'), 'the rule-of-three case';
+};
+
+subtest 'deep nesting saturates rather than failing' => {
+	plan 4;
+	is-deeply sig('*' x 5 ~ 'hi' ~ '*' x 5), ('hi|bi',), 'five each side';
+	my $italic-deep = ('*a *b ' x 10) ~ 'core' ~ (' b* a*' x 10);
+	my $core = parse($italic-deep).head.inlines.first({ .text.contains('core') });
+	ok $core.defined, 'the core text survived twenty nested italics';
+	my $both-deep = ('***x ' x 8) ~ 'core' ~ (' x***' x 8);
+	my $core2 = parse($both-deep).head.inlines.first({ .text.contains('core') });
+	ok $core2.defined, 'and eight nested bold-italics';
+	ok $core2.bold && $core2.italic, 'coming out both bold and italic';
+};
+
+subtest 'unmatched delimiters are literal' => {
+	plan 9;
+	is-deeply sig('**bo'), ('**bo|',), 'a half-typed bold';
+	is-deeply sig('*it'), ('*it|',), 'a half-typed italic';
+	is-deeply sig('a **b'), ('a **b|',), 'a dangling opener mid-line';
+	is-deeply sig('a ** b'), ('a ** b|',), 'space-flanked asterisks';
+	is-deeply sig('**a*'), ('*|', 'a|i'), 'a leftover opener character is literal';
+	is-deeply sig('*a**'), ('a|i', '*|'), 'a leftover closer character is literal';
+	is-deeply sig('x * not italic * y'), ('x * not italic * y|',),
+		'space-flanked delimiters emphasise nothing';
+	is-deeply sig('5 * 3 * 2'), ('5 * 3 * 2|',), 'arithmetic survives';
+	is-deeply sig('a_b'), ('a_b|',), 'a lone intraword underscore';
+};
+
+subtest 'underscores never emphasise inside a word' => {
+	plan 5;
+	is-deeply sig('snake_case_name'), ('snake_case_name|',), 'snake_case is safe';
+	is-deeply sig('a_b_c_d'), ('a_b_c_d|',), 'and so is a run of them';
+	is-deeply sig('__init__'), ('init|b',), 'but a word-bounded pair still works';
+	is-deeply sig('_leading'), ('_leading|',), 'a dangling leading underscore';
+	is-deeply sig('trailing_'), ('trailing_|',), 'and a dangling trailing one';
+};
+
+subtest 'code spans' => {
+	plan 8;
+	is-deeply sig('`code`'), ('code|c',), 'the simple case';
+	is-deeply sig('a `b` c'), ('a |', 'b|c', ' c|'), 'in the middle of text';
+	is-deeply sig('`**not bold**`'), ('**not bold**|c',),
+		'markup inside a code span is verbatim';
+	is-deeply sig('`[not](a link)`'), ('[not](a link)|c',), 'links too';
+	is-deeply sig('`a` `b`'), ('a|c', ' |', 'b|c'), 'two spans on one line';
+	is-deeply sig('`unfinished'), ('`unfinished|',), 'an unclosed backtick is literal';
+	is-deeply sig('a ` b'), ('a ` b|',), 'a lone backtick is literal';
+	is-deeply sig('`  `'), ('  |c',),
+		'padding is only stripped when there is content between';
+};
+
+subtest 'backtick runs of one to four' => {
+	plan 8;
+	is-deeply sig('`one`'), ('one|c',), 'a run of one';
+	is-deeply sig('``two``'), ('two|c',), 'a run of two';
+	is-deeply sig('```three```'), ('three|c',), 'a run of three';
+	is-deeply sig('````four````'), ('four|c',), 'a run of four';
+	is-deeply sig('``a `b` c``'), ('a `b` c|c',), 'a shorter run inside a longer one';
+	is-deeply sig('`a ``b`` c`'), ('a ``b`` c|c',), 'and a longer one inside a shorter';
+	is-deeply sig('`` ` ``'), ('`|c',), 'padding lets a span hold a lone backtick';
+	is-deeply sig('``x`'), ('``x`|',), 'a run of two never closes on a run of one';
+};
+
+subtest 'code spans inherit the emphasis around them' => {
+	plan 3;
+	is-deeply sig('**`code`**'), ('code|bc',), 'bold code';
+	is-deeply sig('*`code`*'), ('code|ic',), 'italic code';
+	is-deeply sig('**a `b` c**'), ('a |b', 'b|bc', ' c|b'), 'mixed into a bold run';
+};
+
+subtest 'links' => {
+	plan 8;
+	is-deeply sig('[text](http://example.com)'), ('text|->http://example.com',),
+		'the ordinary form';
+	is-deeply sig('see [docs](u) now'), ('see |', 'docs|->u', ' now|'),
+		'in the middle of a sentence';
+	is-deeply sig('[a](u) [b](v)'), ('a|->u', ' |', 'b|->v'), 'two links, one line';
+	is-deeply sig('[a](http://x/(y))'), ('a|->http://x/(y)',),
+		'balanced parens in the destination';
+	is-deeply sig('[a [b] c](u)'), ('a [b] c|->u',), 'balanced brackets in the label';
+	is-deeply sig('[a](u "a title")'), ('a|->u',), 'a title is discarded';
+	is-deeply sig('[a](<u v>)'), ('a|->u v',), 'an angle-bracketed destination';
+	is-deeply sig('[](http://z)'), ('http://z|->http://z',),
+		'an empty label falls back to the destination';
+};
+
+subtest 'links that are not links' => {
+	plan 7;
+	is-deeply sig('[text]'), ('[text]|',), 'brackets with no destination';
+	is-deeply sig('[text] (u)'), ('[text] (u)|',), 'a space between the parts';
+	is-deeply sig('[unclosed'), ('[unclosed|',), 'an unclosed label';
+	is-deeply sig('[text](unclosed'), ('[text](unclosed|',),
+		'an unclosed destination, as seen mid-stream';
+	is-deeply sig('[]()'), ('[]()|',), 'nothing at all in either part';
+	is-deeply sig('array[0] = x'), ('array[0] = x|',), 'subscripts are safe';
+	is-deeply sig('a ] b ) c'), ('a ] b ) c|',), 'stray closers are text';
+};
+
+subtest 'link labels are not lexed, but do inherit emphasis' => {
+	plan 4;
+	is-deeply sig('[**bold label**](u)'), ('**bold label**|->u',),
+		'markup in a label stays verbatim';
+	is-deeply sig('**[label](u)**'), ('label|b->u',), 'a link inside bold is bold';
+	is-deeply sig('*[label](u)*'), ('label|i->u',), 'and inside italic, italic';
+	is-deeply sig('[a `b` c](u)'), ('a `b` c|->u',), 'backticks in a label stay too';
+};
+
+subtest 'images degrade to a literal bang plus a link' => {
+	plan 2;
+	is-deeply sig('![alt](u)'), ('!|', 'alt|->u'), 'nothing is dropped';
+	is visible('![alt](u)'), '!alt', 'and the alt text is still readable';
+};
+
+subtest 'adjacent runs merge, empty spans never appear' => {
+	plan 6;
+	is-deeply sig('*a**b*'), ('a**b|i',),
+		'a leftover delimiter merges into the run around it';
+	is-deeply sig('**a****b**'), ('a****b|b',), 'and the same in bold';
+	is-deeply sig('*a* *b*'), ('a|i', ' |', 'b|i'),
+		'separated runs stay separate spans';
+	ok parse('**a** **b** `c` [d](e) *f*').head.inlines.map(*.text.chars).all > 0,
+		'no span has empty text';
+	is-deeply sig('a****b'), ('a****b|',), 'a delimiter run with nothing to wrap';
+	is-deeply sig('**x**'), ('x|b',), 'a one-character bold run';
+};
+
+subtest 'delimiters at the very edges of a line' => {
+	plan 6;
+	is-deeply sig('*a'), ('*a|',), 'opener at the start with no closer';
+	is-deeply sig('a*'), ('a*|',), 'closer at the end with no opener';
+	is-deeply sig('*a b*'), ('a b|i',), 'spanning the whole line';
+	is-deeply sig('**a b**'), ('a b|b',), 'in bold';
+	is-deeply sig('`a b`'), ('a b|c',), 'as code';
+	is-deeply sig('[a b](c)'), ('a b|->c',), 'as a link';
+};
+
+subtest 'inline lexing happens in every block that has inlines' => {
+	plan 5;
+	is-deeply parse('# **bold** heading').head.inlines.map(*.bold).List,
+		(True, False), 'headings';
+	is-deeply parse('- **bold** bullet').head.inlines.map(*.bold).List,
+		(True, False), 'bullets';
+	is-deeply parse('> **bold** quote').head.inlines.map(*.bold).List,
+		(True, False), 'quotes';
+	is-deeply parse('**bold** paragraph').head.inlines.map(*.bold).List,
+		(True, False), 'paragraphs';
+	is-deeply parse("```\n**not bold**\n```").head.lines, ('**not bold**',),
+		'but never inside a code fence';
+};
+
+subtest 'emphasis spanning a soft line break' => {
+	plan 2;
+	is-deeply sig("**bold across\nthe break**"), ('bold across the break|b',),
+		'the join happens before inline lexing';
+	is-deeply sig("a `code\nspan` b"), ('a |', 'code span|c', ' b|'),
+		'code spans too, since the newline is already a space';
+};
+
+subtest 'the Span class itself' => {
+	plan 6;
+	my $span = parse('**bold**').head.inlines.head;
+	isa-ok $span, Markdown::Lex::Span, 'inlines hold Markdown::Lex::Span';
+	is $span.text, 'bold', 'text';
+	ok $span.bold, 'bold is set';
+	nok $span.italic, 'italic is not';
+	nok $span.link.defined, 'link is undefined for ordinary text';
+	dies-ok { $span.text = 'other' }, 'spans are immutable';
+};
+
+subtest 'span gists' => {
+	plan 5;
+	is parse('text').head.inlines.head.gist, 'Span("text")', 'plain';
+	is parse('**b**').head.inlines.head.gist, 'Span("b" :b)', 'bold';
+	is parse('***bi***').head.inlines.head.gist, 'Span("bi" :bi)', 'bold italic';
+	is parse('`c`').head.inlines.head.gist, 'Span("c" :c)', 'code';
+	is parse('[a](u)').head.inlines.head.gist, 'Span("a" ->u)', 'link';
+};
+
+done-testing;

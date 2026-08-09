@@ -1,0 +1,30 @@
+{
+  "auth": "zef:apogee",
+  "authors": [
+    "Matt Doughty"
+  ],
+  "build-depends": [
+  ],
+  "depends": [
+  ],
+  "description": "a total, streaming-tolerant Markdown lexer: typed blocks and",
+  "license": "Artistic-2.0",
+  "name": "Markdown::Lex",
+  "perl": "6.d",
+  "provides": {
+    "Markdown::Lex": "lib/Markdown/Lex.rakumod"
+  },
+  "resources": [
+  ],
+  "source-url": "https://github.com/m-doughty/Markdown-Lex.git",
+  "tags": [
+    "markdown",
+    "lexer",
+    "parser",
+    "terminal",
+    "tui"
+  ],
+  "test-depends": [
+  ],
+  "version": "0.1.0"
+}
