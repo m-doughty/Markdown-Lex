@@ -2,13 +2,19 @@ use Test;
 use lib 'lib';
 use Markdown::Lex;
 
-plan 23;
+plan 29;
 
 #| The plain text of a block's inlines, which is all these tests care about.
 sub btext($block --> Str) { $block.inlines.map(*.text).join }
 
 #| The class names of a parse, minus the module prefix.
 sub kinds($md) { parse($md).map({ .^name.subst('Markdown::Lex::', '') }).List }
+
+#| The plain text of one table row, one string per cell.
+sub cells(@row) { @row.map({ .inlines.map(*.text).join }).List }
+
+#| A one-cell Cell, for the constructor tests.
+sub cell(Str $text = 'x') { Markdown::Lex::Cell.new(inlines => parse($text).head.inlines) }
 
 subtest 'empty and degenerate input' => {
 	plan 8;
@@ -31,17 +37,20 @@ subtest 'the returned List is immutable' => {
 };
 
 subtest 'every block is a Block' => {
-	plan 6;
-	my $md = "# h\n\npara\n\n```\nc\n```\n\n- b\n\n> q\n\n---\n";
+	plan 8;
+	my $md = "# h\n\npara\n\n```\nc\n```\n\n- b\n\n> q\n\n---\n\n| t |\n| - |\n";
 	my @blocks = parse($md);
-	is @blocks.elems, 6, 'six blocks';
+	is @blocks.elems, 7, 'seven blocks';
 	ok @blocks.all ~~ Markdown::Lex::Block, 'all of them are Markdown::Lex::Block';
 	is-deeply kinds($md),
-		<Heading Para CodeFence Bullet Quote Rule>.List,
+		<Heading Para CodeFence Bullet Quote Rule Table>.List,
 		'one of each, in source order';
 	ok Markdown::Lex::Heading ~~ Markdown::Lex::Block, 'Heading isa Block';
 	ok Markdown::Lex::Rule ~~ Markdown::Lex::Block, 'Rule isa Block';
+	ok Markdown::Lex::Table ~~ Markdown::Lex::Block, 'Table isa Block';
 	nok Markdown::Lex::Span ~~ Markdown::Lex::Block, 'Span is not a Block';
+	nok Markdown::Lex::Cell ~~ Markdown::Lex::Block,
+		'nor is a table Cell: it belongs to a Table, not to a document';
 };
 
 subtest 'ATX headings, levels one to six' => {
@@ -213,6 +222,109 @@ subtest 'rules beat bullets where they collide' => {
 	is-deeply kinds('- a - b'), ('Bullet',), 'but text between makes it a bullet';
 };
 
+subtest 'tables: the basic shape' => {
+	plan 10;
+	my $md = "| Name | Age |\n| --- | --- |\n| Bob | 4 |\n| Sue | 41 |";
+	my @blocks = parse($md);
+	is @blocks.elems, 1, 'a whole table is one block';
+	isa-ok @blocks[0], Markdown::Lex::Table, 'and it is a Table';
+	is @blocks[0].columns, 2, 'two columns';
+	is @blocks[0].alignments.elems, 2, 'one alignment per column';
+	is-deeply cells(@blocks[0].header), ('Name', 'Age'), 'the header cells';
+	is @blocks[0].rows.elems, 2, 'two body rows';
+	is-deeply cells(@blocks[0].rows[0]), ('Bob', '4'), 'the first row';
+	is-deeply cells(@blocks[0].rows[1]), ('Sue', '41'), 'the second row';
+	isa-ok @blocks[0].header[0], Markdown::Lex::Cell, 'a cell is a Cell';
+	is-deeply kinds("| a |\n| - |"), ('Table',),
+		'a delimiter row with no body is still a table, with no rows';
+};
+
+subtest 'tables: alignments come from the delimiter row' => {
+	plan 9;
+	sub aligns($sep) { parse("| a | b |\n$sep").head.alignments }
+	is-deeply aligns('| --- | --- |'), ('left', 'left'), 'no colons is left';
+	is-deeply aligns('| :-- | :-- |'), ('left', 'left'), 'a leading colon too';
+	is-deeply aligns('| --: | --: |'), ('right', 'right'), 'a trailing colon is right';
+	is-deeply aligns('| :-: | :-: |'), ('center', 'center'), 'both is center';
+	is-deeply aligns('| :-- | --: |'), ('left', 'right'), 'mixed, per column';
+	is-deeply aligns('| - | :-: |'), ('left', 'center'),
+		'one dash is a perfectly good delimiter cell';
+	is-deeply aligns('---|:---:'), ('left', 'center'),
+		'the outer pipes are optional in the delimiter row as well';
+	is-deeply parse("| a |\n| :-: |").head.alignments, ('center',), 'one column';
+	ok parse("| a | b |\n| --- | --- |").head.alignments.all ~~ Str,
+		'alignments are plain strings';
+};
+
+subtest 'tables: cells are trimmed and the outer pipes are optional' => {
+	plan 8;
+	sub head-of($md) { cells(parse($md).head.header) }
+	is-deeply head-of("| a | b |\n|-|-|"), ('a', 'b'), 'both outer pipes';
+	is-deeply head-of("a | b\n-|-"), ('a', 'b'), 'neither of them';
+	is-deeply head-of("| a | b\n|-|-"), ('a', 'b'), 'only the leading one';
+	is-deeply head-of("a | b |\n-|-|"), ('a', 'b'), 'only the trailing one';
+	is-deeply head-of("|    a    |   b   |\n|-|-|"), ('a', 'b'), 'cells are trimmed';
+	is-deeply head-of("|  | b |\n|-|-|"), ('', 'b'), 'an empty cell is empty';
+	is-deeply parse("|  | b |\n|-|-|").head.header[0].inlines, (),
+		'and holds no spans at all';
+	is-deeply head-of("| a | |\n|-|-|"), ('a', ''),
+		'a trailing empty cell survives, because a pipe made it';
+};
+
+subtest 'tables: escaped pipes and inline markup in cells' => {
+	plan 8;
+	my $escaped = parse("| a \\| b | c |\n|-|-|").head;
+	is $escaped.columns, 2, 'an escaped pipe does not cut a cell';
+	is-deeply cells($escaped.header), ('a | b', 'c'), 'and comes out as a pipe';
+	my $styled = parse("| a | b |\n|-|-|\n| **bold** | `code` |\n| *it* | [d](u) |").head;
+	ok $styled.rows[0][0].inlines.head.bold, 'a cell can hold bold';
+	ok $styled.rows[0][1].inlines.head.code, 'and a code span';
+	ok $styled.rows[1][0].inlines.head.italic, 'and italic';
+	is $styled.rows[1][1].inlines.head.link, 'u', 'and a link';
+	is $styled.rows[1][1].inlines.head.text, 'd', 'whose label is the cell text';
+	is-deeply cells(parse("| `a|b` | c |\n|-|-|-|").head.header), ('`a', 'b`', 'c'),
+		'cells are cut before they are lexed, so a code span does not hide a pipe';
+};
+
+subtest 'tables: ragged rows are normalised to the header' => {
+	plan 6;
+	my $table = parse("| a | b |\n|-|-|\n| 1 | 2 | 3 |\n| 4 |\n| 5 | 6 |").head;
+	is $table.rows.elems, 3, 'three rows, however wide they were written';
+	is-deeply cells($table.rows[0]), ('1', '2'),
+		'a cell past the last column is dropped, as GFM says';
+	is-deeply cells($table.rows[1]), ('4', ''), 'a short row is padded with empties';
+	is-deeply cells($table.rows[2]), ('5', '6'), 'and an exact row is untouched';
+	ok $table.rows.all.elems == $table.columns, 'every row is exactly as wide as the header';
+	is-deeply cells(parse("| a | b |\n|-|-|\n|  |\n").head.rows[0]), ('', ''),
+		'a row of nothing is a row of empty cells';
+};
+
+subtest 'tables: what is not a table, and where one ends' => {
+	plan 12;
+	is-deeply kinds('| a | b |'), ('Para',),
+		'a header row with no delimiter row under it is a paragraph';
+	is-deeply kinds("| a | b |\n|---|"), ('Para',),
+		'and so is one whose delimiter row has the wrong number of columns';
+	is-deeply kinds("| a | b |\n|- - -|---|"), ('Para',),
+		'a delimiter cell may not have spaces in it';
+	is-deeply kinds("| a | b |\n|:|:|"), ('Para',), 'nor colons without a dash';
+	is-deeply kinds("a\n---"), <Para Rule>.List,
+		'a header row needs a pipe, so a setext-looking line is still a rule';
+	is-deeply kinds("a | b\n---"), <Para Rule>.List,
+		'and the delimiter row needs one too, which keeps --- a rule';
+	is-deeply kinds('|---|---|'), ('Para',),
+		'a delimiter row with nothing above it is just text';
+	is-deeply kinds("- a | b\n|-|-|"), ('Bullet',),
+		'a bullet marker wins: the delimiter row continues the bullet';
+	is-deeply kinds("> a | b\n|-|-|"), <Quote Para>.List, 'and so does a quote marker';
+	is-deeply kinds("| a |\n|-|\n| 1 |\n\n| 2 |"), <Table Para>.List,
+		'a blank line ends the table';
+	is-deeply kinds("| a |\n|-|\n| 1 |\nprose"), <Table Para>.List,
+		'so does a line with no pipe in it';
+	is-deeply kinds("| a |\n|-|\n| 1 |\n# h | x"), <Table Heading>.List,
+		'and so does a line that opens a block of its own, pipe or no pipe';
+};
+
 subtest 'a document with one of everything' => {
 	plan 4;
 	my $md = q:to/END/;
@@ -244,26 +356,33 @@ subtest 'a document with one of everything' => {
 };
 
 subtest 'gists' => {
-	plan 6;
+	plan 8;
 	is parse('# Title').head.gist, '[h1] Title', 'heading gist';
 	is parse('text').head.gist, '[para] text', 'paragraph gist';
 	is parse('- item').head.gist, '[bullet d0 -] item', 'bullet gist';
 	is parse('  1. item').head.gist, '[bullet d1 1.] item', 'bullet gist with depth';
 	is parse('> quoted').head.gist, '[quote] quoted', 'quote gist';
+	is parse("| a | b |\n|-|-|\n| 1 | 2 |").head.gist, '[table 2x1] a | b',
+		'table gist: columns by rows, then the header';
+	is parse("| a |\n|-|").head.header.head.gist, 'Cell("a")', 'cell gist';
 	like parse('x' x 200).head.gist, / '…' $ /, 'a long gist is elided';
 };
 
 subtest 'blocks are immutable' => {
-	plan 4;
+	plan 7;
 	my $heading = parse('# Title').head;
 	dies-ok { $heading.level = 2 }, 'level has no writer';
 	dies-ok { parse('- x').head.marker = '*' }, 'marker has no writer';
 	dies-ok { parse('- x').head.depth = 3 }, 'depth has no writer';
 	dies-ok { parse("```\nx\n```").head.closed = False }, 'closed has no writer';
+	my $table = parse("| a | b |\n|-|-|\n| 1 | 2 |").head;
+	dies-ok { $table.alignments[0] = 'right' }, 'alignments cannot be assigned into';
+	dies-ok { $table.rows[0] = () }, 'nor can the row list';
+	dies-ok { $table.header[0].inlines[0] = 'x' }, 'nor a cell inside one';
 };
 
 subtest 'the block constructors defend their own invariants' => {
-	plan 8;
+	plan 15;
 	lives-ok { Markdown::Lex::Heading.new(level => 1) }, 'level 1 is fine';
 	lives-ok { Markdown::Lex::Heading.new(level => 6) }, 'and so is level 6';
 	dies-ok { Markdown::Lex::Heading.new(level => 0) }, 'level 0 is not';
@@ -274,6 +393,28 @@ subtest 'the block constructors defend their own invariants' => {
 	dies-ok { Markdown::Lex::Bullet.new }, 'and needs a marker';
 	dies-ok { Markdown::Lex::CodeFence.new(lines => ()) },
 		'a fence must say whether it is closed';
+	lives-ok {
+		Markdown::Lex::Table.new(
+			alignments => <left right>, header => (cell, cell),
+			rows => ((cell, cell),))
+	}, 'a rectangular table is fine';
+	dies-ok { Markdown::Lex::Table.new }, 'a table needs columns at all';
+	dies-ok {
+		Markdown::Lex::Table.new(alignments => (), header => ())
+	}, 'and cannot have zero of them';
+	dies-ok {
+		Markdown::Lex::Table.new(alignments => <sideways>, header => (cell,))
+	}, 'an alignment has to be one this module knows';
+	dies-ok {
+		Markdown::Lex::Table.new(alignments => <left right>, header => (cell,))
+	}, 'the header has one cell per column';
+	dies-ok {
+		Markdown::Lex::Table.new(alignments => <left>, header => ('x',))
+	}, 'a header cell has to be a Cell';
+	dies-ok {
+		Markdown::Lex::Table.new(
+			alignments => <left>, header => (cell,), rows => ((cell, cell),))
+	}, 'and every row is exactly as wide as the header';
 };
 
 done-testing;

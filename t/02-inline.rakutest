@@ -2,16 +2,25 @@ use Test;
 use lib 'lib';
 use Markdown::Lex;
 
-plan 20;
+plan 24;
 
-#| One compact string per span: text, then flags, then any link destination.
-sub sig($md) {
-	parse($md).head.inlines.map({
-		.text
-			~ '|' ~ (.bold ?? 'b' !! '') ~ (.italic ?? 'i' !! '') ~ (.code ?? 'c' !! '')
-			~ (.link.defined ?? '->' ~ .link !! '')
+#| One compact string per span: text, then flags, then any link destination. A
+#| Break has none of those, so it shows up as itself.
+sub spans(@inlines) {
+	@inlines.map({
+		$_ ~~ Markdown::Lex::Break
+			?? '<break>'
+			!! .text
+				~ '|' ~ (.bold ?? 'b' !! '') ~ (.italic ?? 'i' !! '')
+				~ (.code ?? 'c' !! '') ~ (.link.defined ?? '->' ~ .link !! '')
 	}).List;
 }
+
+#| The spans of the first block, as the default parse sees it.
+sub sig($md) { spans(parse($md).head.inlines) }
+
+#| The same, with the newlines inside a block made hard.
+sub hsig($md) { spans(parse($md, :hard-breaks).head.inlines) }
 
 #| Everything a reader would see, with the markup taken out.
 sub visible($md --> Str) {
@@ -217,6 +226,72 @@ subtest 'emphasis spanning a soft line break' => {
 		'the join happens before inline lexing';
 	is-deeply sig("a `code\nspan` b"), ('a |', 'code span|c', ' b|'),
 		'code spans too, since the newline is already a space';
+};
+
+subtest 'hard breaks are opt-in, and off is the old behaviour' => {
+	plan 8;
+	# Every other test in this suite parses without the option, so the suite as
+	# a whole is the regression pin; these are the explicit ones.
+	for 'plain text', "one\ntwo", "**bold across\nthe break**",
+			"- item\n  continued", "> quote\n> more", "| a |\n|-|\n| x |" -> $md {
+		is-deeply parse($md).map(*.gist).List,
+			parse($md, :!hard-breaks).map(*.gist).List,
+			"'{$md.subst("\n", '\n', :g)}' lexes the same with the option written out";
+	}
+	is-deeply sig("one\ntwo"), ('one two|',), 'the newline is still a space';
+	nok parse("one\ntwo").head.inlines.any ~~ Markdown::Lex::Break,
+		'and no Break is emitted without the option';
+};
+
+subtest 'the Break span' => {
+	plan 13;
+	is-deeply hsig("one\ntwo"), ('one|', '<break>', 'two|'), 'one newline, one Break';
+	is-deeply hsig("a\nb\nc"), ('a|', '<break>', 'b|', '<break>', 'c|'),
+		'two newlines, two Breaks';
+	my $break = parse("a\nb", :hard-breaks).head.inlines[1];
+	isa-ok $break, Markdown::Lex::Break, 'it is a Break';
+	isa-ok $break, Markdown::Lex::Span, 'which is a Span, so old loops keep working';
+	is $break.text, '', 'with no text';
+	nok $break.bold || $break.italic || $break.code, 'no flags';
+	nok $break.link.defined, 'and no link';
+	is $break.gist, 'Break', 'its gist says what it is';
+	dies-ok { $break.text = 'x' }, 'and it is immutable like any other span';
+	is-deeply parse("- item\n  continued", :hard-breaks).head.inlines.map(*.gist).List,
+		('Span("item")', 'Break', 'Span("continued")'), 'bullets take Breaks';
+	is-deeply parse("> one\n> two", :hard-breaks).head.inlines.map(*.gist).List,
+		('Span("one")', 'Break', 'Span("two")'), 'and so do quotes';
+	is-deeply parse("a\n\nb", :hard-breaks).map(*.gist).List,
+		('[para] a', '[para] b'), 'a blank line still separates blocks, without a Break';
+	is-deeply parse("```\na\nb\n```", :hard-breaks).head.lines, ('a', 'b'),
+		'a code fence was line-faithful already and is untouched';
+};
+
+subtest 'emphasis does not cross a hard break' => {
+	plan 7;
+	is-deeply sig("**bold across\nthe break**"), ('bold across the break|b',),
+		'off, the join happens first and the emphasis spans the newline';
+	is-deeply hsig("**bold across\nthe break**"),
+		('**bold across|', '<break>', 'the break**|'),
+		'on, each line is lexed alone and both halves stay literal';
+	is-deeply hsig("a `code\nspan` b"), ('a `code|', '<break>', 'span` b|'),
+		'code spans do not reach across it either';
+	is-deeply hsig("[label](u\n)"), ('[label](u|', '<break>', ')|'), 'nor links';
+	is-deeply hsig("**a**\n*b*"), ('a|b', '<break>', 'b|i'),
+		'but emphasis inside one line is untouched';
+	is-deeply hsig("[a](u)\n`c`"), ('a|->u', '<break>', 'c|c'),
+		'and so are links and code spans';
+	is-deeply hsig("one\n**two"), ('one|', '<break>', '**two|'),
+		'a dangling opener on the last line is literal, as it always was';
+};
+
+subtest 'table cells never hold a Break' => {
+	plan 3;
+	my $table = parse("| a | b |\n|-|-|\n| 1 | 2 |\n| 3 | 4 |", :hard-breaks).head;
+	isa-ok $table, Markdown::Lex::Table, 'a table under :hard-breaks is still a table';
+	nok $table.header.map(*.inlines).flat.any ~~ Markdown::Lex::Break,
+		'no Break in the header: a row is a line, so there is no newline in it';
+	nok $table.rows.map({ .map(*.inlines) }).flat.any ~~ Markdown::Lex::Break,
+		'and none in the body';
 };
 
 subtest 'the Span class itself' => {

@@ -63,12 +63,16 @@ Markdown::Lex::CodeFence    | C<Str $.lang>, C<@.lines>, C<Bool:D $.closed>
 Markdown::Lex::Bullet       | C<Int:D $.depth> (0-based), C<Str:D $.marker>, C<@.inlines>
 Markdown::Lex::Quote        | C<@.inlines>
 Markdown::Lex::Rule         | (none)
+Markdown::Lex::Table        | C<@.alignments>, C<@.header>, C<@.rows>, C<.columns>
 
 =end table
 
 The classes are plain global names. C<use Markdown::Lex;> exports exactly one
 symbol — the C<parse> sub — and the classes are reachable fully qualified,
 which is what you want in a C<given>/C<when> anyway.
+
+A table's cells are C<Markdown::Lex::Cell>, which is B<not> a Block — it is a
+holder for one cell's C<@.inlines> and nothing else. See L<#TABLES>.
 
 =head2 Spans are flat, not a tree
 
@@ -104,6 +108,12 @@ emphasis saturate at C<bold + italic> and cost nothing. Adjacent runs with
 identical flags are merged, and a span with empty text is never emitted, so a
 renderer can loop over C<@.inlines> without defensive checks.
 
+The span vocabulary has exactly one other member, and you only ever meet it if
+you asked for it: C<Markdown::Lex::Break>, a zero-text C<Span> subclass emitted
+under C<parse>'s C<:hard-breaks> option to mark a newline the author meant. A
+renderer that has never heard of it prints C<.text> and draws nothing, which is
+why it is a C<Span> and not a class of its own. See L<#HARD LINE BREAKS>.
+
 =head1 STREAMING
 
 The prefix guarantee, as a consumer uses it:
@@ -131,6 +141,17 @@ C<[label](htt>          | one literal span C<"[label](htt">
 C<`unfinished>          | one literal span C<"`unfinished">
 
 =end table
+
+A pipe table takes two lines before it is a table at all, so what it degrades to
+is an honest paragraph rather than a placeholder:
+
+=begin code :lang<raku>
+
+parse("| a | b |");             # one Para: a header row on its own is text
+parse("| a | b |\n|---");       # one Para: one delimiter cell, two header cells
+parse("| a | b |\n|-|-");       # a Table, two columns wide, with no rows yet
+
+=end code
 
 C<CodeFence.closed> is the one place the distinction is surfaced deliberately:
 a renderer can draw an unclosed fence with a "still writing" affordance, and it
@@ -165,6 +186,11 @@ Consecutive quote lines merge into one C<Quote>.
 =item B<Rules> — three or more C<->, C<*> or C<_> alone on a line, spaces
 allowed between them. This wins over the bullet reading, so C<- - -> is a rule,
 as CommonMark says.
+
+=item B<Tables> — a row of pipe-separated cells with a delimiter row under it.
+Both lines have to carry a pipe, and the two have to agree on how many columns
+there are; without that the header row is ordinary paragraph text. L<#TABLES>
+has the whole of it.
 
 =item B<Paragraphs> — everything else. Consecutive non-blank, non-structural
 lines merge into one C<Para> and the line breaks between them become single
@@ -211,6 +237,253 @@ comes back bold. C<[](url)> renders the URL as its own label.
 
 An unmatched delimiter is I<always> literal text. Nothing is ever dropped.
 
+=head1 TABLES
+
+A GFM pipe table is a header row, a B<delimiter row> underneath it that gives
+every column its alignment, and any number of body rows:
+
+=begin code :lang<raku>
+
+my $table = parse(q:to/MD/).head;
+    | Package | Version | Status  |
+    |:--------|:-------:|--------:|
+    | Selkie  | 0.13.0  | shipped |
+    | Sadna   | 0.2.0   | soon    |
+    MD
+
+$table.columns;                          # 3
+$table.alignments;                       # ("left", "center", "right")
+$table.header[0].inlines».text.join;     # "Package"
+$table.rows.elems;                       # 2
+$table.rows[1][2].inlines».text.join;    # "soon"
+$table.gist;                     # "[table 3x2] Package | Version | Status"
+
+=end code
+
+The three attributes are rectangular by construction: C<@.alignments>,
+C<@.header> and every row in C<@.rows> are all C<.columns> long, always, so a
+renderer can zip a row against the alignments without counting or guarding
+anything.
+
+C<@.alignments> holds plain lowercase strings — C<'left'>, C<'center'> or
+C<'right'> — rather than an enum, so that a C<when 'center'> in a renderer
+needs no import and a debug dump reads as itself. A delimiter cell with no
+colons is C<'left'>, because that is what every renderer draws it as.
+
+=head2 What makes a table
+
+Two lines, checked together:
+
+=item The B<header row> is any line with an unescaped pipe in it that is not
+already something else. Structural markers win, so C<< - a | b >> is a bullet
+and C<< > a | b >> is a quote, whatever sits under them.
+
+=item The B<delimiter row> is the line directly below, split into cells the same
+way. Every cell must be a run of one or more C<-> with an optional leading
+and/or trailing C<:>, and there must be exactly as many of them as the header
+had. It must contain a pipe of its own, which is what keeps C<---> a thematic
+break and C<-> a bullet instead of turning every dash under a piped line into a
+one-column table.
+
+=begin code :lang<raku>
+
+parse("a | b\n---|---");       # a Table: 2 header cells, 2 delimiter cells
+parse("a | b\n---");           # a Para and a Rule: one delimiter cell, not two
+parse("| a | b |\n|- - -|-|"); # one Para: spaces are not allowed in a delimiter
+parse("| a |\n|-|");           # a Table, one column wide
+parse("a\n-|-");               # one Para of both lines: the header has no pipe
+
+=end code
+
+Alignment comes from the colons: C<:---> and C<---> are C<'left'>, C<:---:> is
+C<'center'>, C<---:> is C<'right'>. A single C<-> is a perfectly good delimiter
+cell, so C<|-|-|> is the shortest two-column table you can write.
+
+A table interrupts an open paragraph, as GFM says it does — the paragraph is
+closed above it and the table starts:
+
+=begin code :lang<raku>
+
+parse("intro\n| a | b |\n|-|-|").map(*.gist);
+# [para] intro
+# [table 2x0] a | b
+
+=end code
+
+=head2 Cells
+
+Cells are trimmed, and the outer pipes are the table's punctuation rather than
+empty cells: C<< | a | b | >>, C<< a | b >> and C<< | a | b >> are all the same
+two cells. An empty cell that no outer pipe created survives, which is how you
+write a trailing empty one:
+
+=begin code :lang<raku>
+
+parse("| a | |\n|-|-|").head.header».inlines».elems;   # (1, 0)
+
+=end code
+
+Each cell's C<@.inlines> is lexed exactly the way a paragraph's is — same
+C<Markdown::Lex::Span>, same flags, same merging — so emphasis, code spans and
+links inside a cell all work:
+
+=begin code :lang<raku>
+
+my $row = parse("| a | b |\n|-|-|\n| **hi** | [d](u) |").head.rows[0];
+$row[0].inlines.head.gist;    # Span("hi" :b)
+$row[1].inlines.head.gist;    # Span("d" ->u)
+
+=end code
+
+The order matters and is GFM's: B<cells are cut first, then each cell is lexed>.
+A pipe inside a code span is therefore still a cell boundary —
+C<< | `a|b` | >> is two cells holding C<`a> and C<b`> — which looks wrong for
+about a second and is the only rule that can be implemented without lexing the
+whole row twice. To put a pipe inside a cell, escape it:
+
+=begin code :lang<raku>
+
+parse("| a \\| b |\n|-|").head.header[0].inlines.head.text;   # "a | b"
+
+=end code
+
+C<\|> is the only backslash escape in this module (see L<#DIVERGENCES AND
+NON-GOALS>), and it exists because there is otherwise no way at all to get a
+pipe into a cell. It is recognised anywhere on a line, so a paragraph line whose
+only pipes are escaped is not a header candidate at all.
+
+=head2 Ragged rows
+
+Rows are normalised to the header's width, which is GFM's rule: cells past the
+last column are B<dropped>, and a row that stops early is padded with empty
+cells.
+
+=begin code :lang<raku>
+
+my @rows = parse("| a | b |\n|-|-|\n| 1 | 2 | 3 |\n| 4 |").head.rows;
+@rows[0]».inlines».elems;    # (1, 1)   -- the 3 went nowhere
+@rows[1]».inlines».elems;    # (1, 0)   -- the missing cell is empty
+
+=end code
+
+This is the one place in the module where text goes in and does not come out,
+and it is a deliberate divergence from "nothing is ever dropped": the
+alternative — a row wider than its own table — pushes the problem onto every
+renderer instead. A consumer that must not lose a keystroke should treat a
+C<Table> as advisory and keep the source text, the way it already has to for the
+C<:!closed> case.
+
+=head2 Where a table ends
+
+A table takes rows until one of these, whichever comes first:
+
+=item a blank line,
+
+=item a line with no unescaped pipe in it,
+
+=item a line that opens a block of its own — a heading, a fence, a rule, a
+bullet or a quote — even if it does have a pipe,
+
+=item the end of the input.
+
+=begin code :lang<raku>
+
+parse("| a |\n|-|\n| 1 |\nprose").map(*.gist);
+# [table 1x1] a
+# [para] prose
+
+=end code
+
+That second rule is a deliberate divergence: C<cmark-gfm> reads a pipeless line
+under a table as a one-cell row and pads the rest. Ending the table is the
+better answer for text that is still arriving, where the line after a table is
+almost always the next paragraph and swallowing it into the table makes the
+whole screen jump.
+
+=head2 A table while it is still arriving
+
+The two-line rule falls out of prefix-stability rather than fighting it. Each
+stage below is what C<parse> returns for that prefix, and no character of the
+document is off the screen at any of them:
+
+=begin code :lang<raku>
+
+parse("| Name");                            # [para] | Name
+parse("| Name | Age |");                    # [para] | Name | Age |
+parse("| Name | Age |\n|-");                # [para] | Name | Age | |-
+parse("| Name | Age |\n|-|-");              # [table 2x0] Name | Age
+parse("| Name | Age |\n|-|-\n| Bob | 4 |"); # [table 2x1] Name | Age
+parse("| Name | Age |\n|-|-\n| Bob | 4 |\n| Sue |");
+                                            # [table 2x2] Name | Age
+
+=end code
+
+A renderer that draws C<.header> and C<.rows> as they are gets a table that
+grows a row at a time and never redraws a cell it has already drawn.
+
+=head1 HARD LINE BREAKS
+
+C<parse> takes one option:
+
+=begin code :lang<raku>
+
+parse($text, :hard-breaks);
+
+=end code
+
+Off — the default, and byte-for-byte the behaviour described everywhere
+else in this document — the newlines inside a paragraph, bullet or quote are
+soft: the lines are joined with single spaces and lexed as one run of text,
+because that
+is what Markdown means by a line break.
+
+On, every one of those newlines becomes a C<Markdown::Lex::Break> span sitting
+between the two lines' spans:
+
+=begin code :lang<raku>
+
+parse("one\ntwo").head.inlines;                # Span("one two")
+parse("one\ntwo", :hard-breaks).head.inlines;  # Span("one") Break Span("two")
+
+=end code
+
+It is for rendering text a human typed, where the newlines are where they
+are on purpose — a chat message, a commit message, a form field — and joining
+them into a wall of prose is visibly wrong. It changes nothing else: blank
+lines still separate blocks, headings and rules are single lines anyway, a
+C<CodeFence> was already line-faithful, and table cells never contain a
+C<Break> because a row is a line.
+
+A C<Break> has no text, no flags and no link, and it is the only span in the
+module whose C<.text> is the empty string. Draw it as a newline; ignore it and
+you get the old wall of prose back, minus the spaces.
+
+=head2 Emphasis does not cross a hard break
+
+Under C<:hard-breaks> each line is lexed on its own, so a delimiter cannot reach
+across a newline to find its partner:
+
+=begin code :lang<raku>
+
+parse("**bold across\nthe break**").head.inlines;
+# Span("bold across the break" :b)                 -- one bold span
+
+parse("**bold across\nthe break**", :hard-breaks).head.inlines;
+# Span("**bold across") Break Span("the break**")  -- literal, both halves
+
+=end code
+
+This diverges from GFM, where emphasis I<does> span a soft break. It is the
+honest reading of what the option asks for — if a newline is a line break,
+the line is the unit — and it is the cheap one: the alternative is lexing the
+joined text and then mapping span offsets back onto lines, which is a second
+model to keep correct for a case (emphasis opened on one line and closed on the
+next) that human-typed text almost never contains. Both behaviours are pinned by
+the test suite, so the divergence cannot drift.
+
+Prefix-stability is unaffected, and for the same reason: the option changes only
+how one block's already-collected lines are lexed.
+
 =head1 DIVERGENCES AND NON-GOALS
 
 Deliberately not implemented. Each of these degrades to literal text, which is
@@ -223,12 +496,17 @@ rule here, not an H2.
 cliff: structural markers are recognised at any indentation, and indentation
 means depth for bullets and nothing anywhere else.
 
-=item Tables, images, raw HTML, autolinks, footnotes, reference links, entity
-references, and hard line breaks (two trailing spaces). C<![alt](url)> lexes as
-a literal C<!> followed by a link.
+=item Images, raw HTML, autolinks, footnotes, reference links and entity
+references. C<![alt](url)> lexes as a literal C<!> followed by a link.
 
-=item Backslash escapes. C<\*> is a backslash and an asterisk, and the asterisk
-still opens emphasis.
+=item Hard line breaks written as two trailing spaces, or as a trailing
+backslash. Trailing whitespace is trimmed and that is the end of it — a
+deliberate newline is asked for with C<:hard-breaks> (L<#HARD LINE BREAKS>),
+which is honest about being a mode rather than pretending a renderer can see
+invisible characters in a diff.
+
+=item Backslash escapes, with exactly one exception: C<\|> inside a table row.
+C<\*> is a backslash and an asterisk, and the asterisk still opens emphasis.
 
 =item Nested block structure. A quote inside a quote, a list inside a quote, or
 a fence inside a bullet are all lexed at the top level; C<Bullet.depth> is the
@@ -261,11 +539,16 @@ unit module Markdown::Lex;
 #| How much of a block's text C<.gist> shows before it gives up and elides.
 my constant GIST-WIDTH = 48;
 
-#| The flat text of a span list, for gists and nothing else.
-my sub preview(@inlines --> Str:D) {
-	my $text = @inlines.map(*.text).join;
+#| The three column alignments a table's delimiter row can ask for.
+my constant ALIGNMENTS = <left center right>;
+
+#| One gist's worth of text, elided if it runs long.
+my sub elide(Str $text --> Str:D) {
 	$text.chars > GIST-WIDTH ?? $text.substr(0, GIST-WIDTH) ~ '…' !! $text;
 }
+
+#| The flat text of a span list, for gists and nothing else.
+my sub preview(@inlines --> Str:D) { elide(@inlines.map(*.text).join) }
 
 #|( One styled run of text. The atom of everything inline: a renderer walks a
     block's C<@.inlines> and draws each of these with whatever the flags mean on
@@ -292,6 +575,21 @@ class Span {
 			~ ($flags ne '' ?? " :$flags" !! '')
 			~ ($!link.defined ?? " ->$!link" !! '') ~ ')';
 	}
+}
+
+#|( A line break the author typed on purpose, produced only under C<parse>'s
+    C<:hard-breaks> option. It carries no text: it is a marker sitting between
+    two runs of spans saying "the newline here was meant".
+
+    It is a C<Span> so that a renderer which has never heard of it keeps
+    working — walking C<@.inlines> and printing C<.text> draws the empty
+    string and nothing moves — while a renderer which has can C<when
+    Markdown::Lex::Break> and start a new line. It is the one span whose text
+    is empty, and it never carries a flag or a link. )
+class Break is Span {
+	method new(--> Break:D) { self.bless(text => '') }
+
+	method gist(--> Str:D) { 'Break' }
 }
 
 #|( The base of the block taxonomy. Never produced on its own: it exists so a
@@ -369,6 +667,75 @@ class Quote is Block {
 #| A thematic break.
 class Rule is Block {
 	method gist(--> Str:D) { '[rule]' }
+}
+
+#|( One cell of a table. It holds spans rather than text so that C<**bold**>,
+    C<`code`> and C<[links](u)> inside a cell reach the renderer exactly the way
+    they do inside a paragraph: C<Cell.inlines> here I<is> C<Para.inlines>
+    there, same class, same flat list, same guarantees.
+
+    A cell is not a C<Block> — it has no standing of its own, and a consumer
+    only ever meets one through a C<Table>. )
+class Cell {
+	#| A flat List of Span, empty for an empty cell. Never holds a Break: a
+	#| table row is one line, so there is no newline in it to be hard.
+	has @.inlines;
+
+	submethod TWEAK { @!inlines := @!inlines.List }
+
+	method gist(--> Str:D) { 'Cell(' ~ preview(@!inlines).raku ~ ')' }
+}
+
+#|( A GFM pipe table: a header row, a delimiter row that gave every column its
+    alignment, and zero or more body rows.
+
+    The three attributes are rectangular by construction — C<@.alignments>,
+    C<@.header> and every row of C<@.rows> have the same length — so a
+    renderer can zip them together without counting anything:
+
+    =begin code :lang<raku>
+    for @($table.rows) -> @row {
+        for @row Z @($table.alignments) -> ($cell, $align) {
+            print pad($cell.inlines».text.join, $align);
+        }
+    }
+    =end code )
+class Table is Block {
+	#| One per column, and at least one: C<'left'>, C<'center'> or C<'right'>.
+	#| A delimiter cell with no colons is C<'left'>, which is what every
+	#| renderer draws it as anyway.
+	has @.alignments;
+	#| The header row: one C<Cell> per column.
+	has @.header;
+	#| The body: a List of rows, each a List of one C<Cell> per column. Empty
+	#| for a table whose delimiter row has arrived but whose body has not.
+	has @.rows;
+
+	submethod TWEAK {
+		@!alignments := @!alignments.List;
+		@!header := @!header.List;
+		@!rows := @!rows.map({ $_ ~~ Positional ?? .List !! ($_,) }).List;
+
+		die 'a table needs at least one column' unless @!alignments;
+		die "an alignment is one of {ALIGNMENTS.join(', ')}"
+			unless @!alignments.all ~~ ALIGNMENTS.any;
+		die 'a table header has exactly one cell per column'
+			unless @!header.elems == @!alignments.elems;
+		die 'a table cell is a Markdown::Lex::Cell' unless @!header.all ~~ Cell;
+		for @!rows -> @row {
+			die 'a table row has exactly one cell per column'
+				unless @row.elems == @!alignments.elems;
+			die 'a table cell is a Markdown::Lex::Cell' unless @row.all ~~ Cell;
+		}
+	}
+
+	#| How many columns the delimiter row declared. Always one or more.
+	method columns(--> Int:D) { @!alignments.elems }
+
+	method gist(--> Str:D) {
+		'[table ' ~ @!alignments.elems ~ 'x' ~ @!rows.elems ~ '] '
+			~ elide(@!header.map({ .inlines.map(*.text).join }).join(' | '));
+	}
 }
 
 # ---------------------------------------------------------------------------
@@ -718,6 +1085,21 @@ my sub lex-inline(Str $text --> List) {
 	build-spans(@nodes, $bold, $italic);
 }
 
+#|( The inline pipeline for a block whose newlines are meaningful: one run of
+    spans per line, with a C<Break> between each pair of lines.
+
+    Lexing per line rather than lexing the joined text is the whole difference
+    C<:hard-breaks> makes inline: a delimiter cannot reach across a newline to
+    find its partner, because the lexer never sees the two lines together. )
+my sub lex-lines(@lines --> List) {
+	my @out;
+	for @lines.kv -> $k, $line {
+		@out.push: Break.new if $k;
+		@out.append: lex-inline($line);
+	}
+	@out.List;
+}
+
 # ---------------------------------------------------------------------------
 # Block lexing
 # ---------------------------------------------------------------------------
@@ -842,6 +1224,111 @@ my sub match-quote(Str $rest) {
 	$body;
 }
 
+#|( Does this line carry a pipe that a table would cut a cell at?
+
+    C<\|> does not count: a backslash immediately before a pipe escapes it. That
+    is the only backslash escape in the whole module, and it is here because
+    there is otherwise no way at all to put a pipe inside a cell. )
+my sub has-pipe(Str $rest --> Bool:D) {
+	# Most lines have no pipe at all, and the scan is only worth entering when
+	# there is something in there for it to find.
+	return False unless $rest.contains('|');
+	my $chars = $rest.chars;
+	my $i = 0;
+	while $i < $chars {
+		my $c = $rest.substr($i, 1);
+		if $c eq '\\' && $i + 1 < $chars && $rest.substr($i + 1, 1) eq '|' {
+			$i += 2;
+			next;
+		}
+		return True if $c eq '|';
+		$i++;
+	}
+	False;
+}
+
+#|( Cut one table row into its trimmed cell texts, GFM style: the outer pipes
+    are the table's own punctuation rather than empty cells, C<\|> is a literal
+    pipe, and the result always has at least one cell. )
+my sub split-row(Str $rest --> List) {
+	my @cells;
+	my $chars = $rest.chars;
+	my $start = 0;
+	my $i = 0;
+	my $escaped = False;
+
+	my sub cut(Int $upto) {
+		my $cell = $rest.substr($start, $upto - $start).trim;
+		# Unescaping is a whole extra pass over the cell, so it only happens to
+		# the cells that actually contain an escape.
+		@cells.push: $escaped ?? $cell.subst("\\|", '|', :g) !! $cell;
+		$escaped = False;
+	}
+
+	while $i < $chars {
+		my $c = $rest.substr($i, 1);
+		if $c eq '\\' && $i + 1 < $chars && $rest.substr($i + 1, 1) eq '|' {
+			$escaped = True;
+			$i += 2;
+			next;
+		}
+		if $c eq '|' {
+			cut($i);
+			$start = $i + 1;
+		}
+		$i++;
+	}
+	cut($chars);
+
+	# `| a | b |` is two cells, not four. An empty cell that no outer pipe
+	# created survives, which is how `| a | |` writes a trailing empty one.
+	@cells.shift if @cells.elems > 1 && @cells[0] eq '';
+	@cells.pop if @cells.elems > 1 && @cells[*-1] eq '';
+	@cells.List;
+}
+
+#|( The alignments a delimiter row declares for a header of C<$cols> columns, or
+    Nil when this line is not one.
+
+    The row has to carry a pipe of its own. That is what keeps C<---> a thematic
+    break and C<-> a bullet instead of turning every dash under a line with a
+    pipe in it into a one-column table. )
+my sub match-separator(Str $rest, Int:D $cols) {
+	return Nil unless has-pipe($rest);
+	my @cells = split-row($rest);
+	return Nil unless @cells.elems == $cols;
+
+	my @alignments;
+	for @cells -> $cell {
+		return Nil unless $cell ~~ / ^ ':'? '-'+ ':'? $ /;
+		my $left = $cell.starts-with(':');
+		my $right = $cell.ends-with(':');
+		@alignments.push:
+			$left && $right ?? 'center' !! ($right ?? 'right' !! 'left');
+	}
+	@alignments.List;
+}
+
+#|( One row's cells, normalised to the header's width the way GFM says: the
+    extras are dropped and the shortfall is padded with empty cells, so every
+    row of a Table is exactly as wide as its header. )
+my sub row-cells(@raw, Int:D $cols --> List) {
+	(^$cols).map({ Cell.new(inlines => lex-inline(@raw[$_] // '')) }).List;
+}
+
+#|( Does this line start a block of its own? Asked only of a line that might
+    otherwise have continued a table's body, so that a heading, a fence, a rule,
+    a bullet or a quote under a table ends the table rather than being eaten as
+    a row with a pipe in it. )
+my sub starts-block(Str $rest --> Bool:D) {
+	return True if match-fence($rest).defined;
+	return True if match-heading($rest).defined;
+	return True if is-rule($rest);
+	return True if match-bullet($rest).defined;
+	return True if match-quote($rest).defined;
+	False;
+}
+
 #|( Lex Markdown into a flat, immutable C<List> of block objects.
 
     Total: every input produces a List, including C<Str:U> and C<''> (both give
@@ -849,14 +1336,20 @@ my sub match-quote(Str $rest) {
     degrades unterminated constructs to literal text or, for a code fence, to a
     block with C<:!closed>.
 
+    C<:hard-breaks> turns the soft line breaks inside a paragraph, bullet or
+    quote into C<Break> spans instead of spaces, and is off by default.
+
     =begin code :lang<raku>
     my @blocks = parse("- one\n- two\n\n> quoted **hard**\n");
     @blocks.map(*.gist).join("\n");
     # [bullet d0 -] one
     # [bullet d0 -] two
     # [quote] quoted hard
+
+    parse("one\ntwo").head.inlines;                 # Span("one two")
+    parse("one\ntwo", :hard-breaks).head.inlines;   # Span("one") Break Span("two")
     =end code )
-our sub parse(Str $text --> List) is export {
+our sub parse(Str $text, Bool:D :$hard-breaks = False --> List) is export {
 	return () unless $text.defined;
 	# Literal Str needles, not a regex: Raku stores CR LF as a single grapheme,
 	# so /\r\n/ never matches one and /\n/ never finds one either.
@@ -877,8 +1370,11 @@ our sub parse(Str $text --> List) is export {
 
 	my sub flush() {
 		return unless $open-kind.defined;
-		my $joined = @open-lines.grep({ $_ ne '' }).join(' ');
-		my @inlines = lex-inline($joined);
+		# Off, the lines of a block are one run of text with its newlines spent
+		# as spaces. On, each newline is a Break and each line is lexed alone.
+		my @inlines = $hard-breaks
+			?? lex-lines(@open-lines)
+			!! lex-inline(@open-lines.grep({ $_ ne '' }).join(' '));
 		given $open-kind {
 			when 'para' {
 				@blocks.push: Para.new(:@inlines);
@@ -959,6 +1455,36 @@ our sub parse(Str $text --> List) is export {
 			@open-lines.push: $qtext.trim;
 			$i++;
 			next;
+		}
+
+		# A pipe table, which takes two lines to recognise: this one has a pipe
+		# in it, and the one under it is a delimiter row of the same width. With
+		# only the first line in hand the text is an ordinary paragraph, which is
+		# exactly what makes a table arriving one line at a time prefix-stable.
+		if $i + 1 < @lines.elems && $rest.contains('|')
+			&& @lines[$i + 1].contains('|') && has-pipe($rest) {
+			my @header = split-row($rest);
+			with match-separator(split-indent(@lines[$i + 1])[1], @header.elems)
+				-> @alignments {
+				flush();
+				my $cols = @alignments.elems;
+				my @rows;
+				my $j = $i + 2;
+				while $j < @lines.elems {
+					last if is-blank(@lines[$j]);
+					my $rrest = split-indent(@lines[$j])[1];
+					# A line with no pipe, or one that opens a block of its own,
+					# is not a row: the table ends above it.
+					last unless has-pipe($rrest);
+					last if starts-block($rrest);
+					@rows.push: row-cells(split-row($rrest), $cols);
+					$j++;
+				}
+				@blocks.push: Table.new(
+					:@alignments, header => row-cells(@header, $cols), :@rows);
+				$i = $j;
+				next;
+			}
 		}
 
 		# Ordinary text: continues an open paragraph or bullet, otherwise opens

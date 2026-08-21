@@ -57,11 +57,23 @@ The blocks
 <th>Class</th> <th>Attributes</th>
 </tr></thead>
 <tbody>
-<tr> <td>Markdown::Lex::Heading</td> <td>C&lt;Int:D $.level&gt; (1..6), C&lt;@.inlines&gt;</td> </tr> <tr> <td>Markdown::Lex::Para</td> <td>C&lt;@.inlines&gt;</td> </tr> <tr> <td>Markdown::Lex::CodeFence</td> <td>C&lt;Str $.lang&gt;, C&lt;@.lines&gt;, C&lt;Bool:D $.closed&gt;</td> </tr> <tr> <td>Markdown::Lex::Bullet</td> <td>C&lt;Int:D $.depth&gt; (0-based), C&lt;Str:D $.marker&gt;, C&lt;@.inlines&gt;</td> </tr> <tr> <td>Markdown::Lex::Quote</td> <td>C&lt;@.inlines&gt;</td> </tr> <tr> <td>Markdown::Lex::Rule</td> <td>(none)</td> </tr>
+<tr> <td>Markdown::Lex::Heading</td> <td>C&lt;Int:D $.level&gt; (1..6), C&lt;@.inlines&gt;</td> </tr> <tr> <td>Markdown::Lex::Para</td> <td>C&lt;@.inlines&gt;</td> </tr> <tr> <td>Markdown::Lex::CodeFence</td> <td>C&lt;Str $.lang&gt;, C&lt;@.lines&gt;, C&lt;Bool:D $.closed&gt;</td> </tr> <tr> <td>Markdown::Lex::Bullet</td> <td>C&lt;Int:D $.depth&gt; (0-based), C&lt;Str:D $.marker&gt;, C&lt;@.inlines&gt;</td> </tr> <tr> <td>Markdown::Lex::Quote</td> <td>C&lt;@.inlines&gt;</td> </tr> <tr> <td>Markdown::Lex::Rule</td> <td>(none)</td> </tr> <tr> <td>Markdown::Lex::Table</td> <td>C&lt;@.alignments&gt;, C&lt;@.header&gt;, C&lt;@.rows&gt;, C&lt;.columns&gt;</td> </tr>
 </tbody>
 </table>
 
-All six are immutable, all six are a `Markdown::Lex::Block`, and all six have a `.gist` worth printing. `use Markdown::Lex;` exports one symbol — `parse` — and the classes are reachable fully qualified, which is what a `given`/`when` wants anyway.
+All seven are immutable, all seven are a `Markdown::Lex::Block`, and all seven have a `.gist` worth printing. `use Markdown::Lex;` exports one symbol — `parse` — and the classes are reachable fully qualified, which is what a `given`/`when` wants anyway.
+
+A table's cells are `Markdown::Lex::Cell`, which holds one cell's `@.inlines` and nothing else — the same flat spans a paragraph has, so a renderer draws a cell with the code it already has:
+
+```raku
+my $table = parse("| Name | Age |\n|:-----|----:|\n| Bob | 4 |").head;
+
+$table.columns;                          # 2
+$table.alignments;                       # ("left", "right")
+$table.rows[0][0].inlines».text.join;    # "Bob"
+```
+
+A table needs its delimiter row before it is a table: until that second line arrives the header row is an ordinary paragraph, which is what keeps a table that is still being typed from flickering in and out of existence.
 
 The spans
 ---------
@@ -90,16 +102,26 @@ So there is no nesting depth limit and no recursion. Adjacent runs with identica
 What it lexes
 -------------
 
-ATX headings, fenced code (backticks or tildes, with an info word), bullets (`-`/`*`/`+` and ordinals, with a depth taken from the indentation), block quotes, thematic breaks, and paragraphs that merge their soft line breaks into spaces. Inline: code spans, `**bold**`, `*italic*`, `_italic_`, `__bold__`, `***both***` and `[text](destination)`.
+ATX headings, fenced code (backticks or tildes, with an info word), bullets (`-`/`*`/`+` and ordinals, with a depth taken from the indentation), block quotes, thematic breaks, GFM pipe tables, and paragraphs that merge their soft line breaks into spaces. Inline: code spans, `**bold**`, `*italic*`, `_italic_`, `__bold__`, `***both***` and `[text](destination)`.
 
 Emphasis follows CommonMark's delimiter-run rules closely enough that the cases which bite in practice come out right — `snake_case_name` is not italic, `5 * 3 * 2` is arithmetic, `*a **b** c*` nests, and a leftover delimiter is literal text rather than a swallowed one.
+
+One option
+----------
+
+```raku
+parse("one\ntwo").head.inlines;                # Span("one two")
+parse("one\ntwo", :hard-breaks).head.inlines;  # Span("one") Break Span("two")
+```
+
+`:hard-breaks` is for drawing text a human typed, where the newlines are where they are on purpose: each one becomes a zero-text `Markdown::Lex::Break` span instead of a space. It is off by default and changes nothing else. Under it each line is lexed on its own, so emphasis does not reach across a newline — a divergence from GFM that the module's Pod argues for at length.
 
 What it does not lex
 --------------------
 
-Setext headings, indented code blocks, tables, images, raw HTML, autolinks, footnotes, reference links, hard line breaks and backslash escapes. Nested block structure is out too: `Bullet.depth` is the only nesting a consumer gets.
+Setext headings, indented code blocks, images, raw HTML, autolinks, footnotes, reference links, hard line breaks written as two trailing spaces, and backslash escapes bar `\|` in a table row. Nested block structure is out too: `Bullet.depth` is the only nesting a consumer gets.
 
-Every one of them degrades to literal text, which is this module's only failure mode. Nothing is ever dropped.
+Every one of them degrades to literal text, which is this module's only failure mode. Nothing is ever dropped — with one documented exception, GFM's rule that a table row wider than its own header loses the extra cells.
 
 The full list of divergences, with reasons, is in the module's own Pod: `raku --doc lib/Markdown/Lex.rakumod`, or just open the file — it opens with them.
 

@@ -2,7 +2,7 @@ use Test;
 use lib 'lib';
 use Markdown::Lex;
 
-plan 18;
+plan 20;
 
 #| Seconds spent lexing, for the guards against a quadratic regression. The
 #| bounds below are generous by two orders of magnitude: they are there to catch
@@ -175,9 +175,47 @@ subtest 'ambiguous heading and fence lines' => {
 	is parse('~~').head.^name, 'Markdown::Lex::Para', 'two tildes';
 };
 
+subtest 'pathological tables' => {
+	plan 8;
+	my $pipes = '|' x 5_000;
+	ok timed({ parse($pipes) }) < 10, 'five thousand pipes on a line';
+	ok timed({ parse("$pipes\n$pipes") }) < 10,
+		'and again with a second pipe line under it to split against';
+
+	my $wide = ('| a ' x 2_000) ~ "|\n" ~ ('|---' x 2_000) ~ "|\n" ~ ('| x ' x 2_000) ~ '|';
+	my $wide-elapsed = timed { parse($wide) };
+	ok $wide-elapsed < 10, "a two thousand column table lexed in {$wide-elapsed.round(0.01)}s";
+	is parse($wide).head.columns, 2_000, 'with every column accounted for';
+
+	my $tall = "| a | b |\n|-|-|\n" ~ ("| 1 | 2 |\n" x 5_000);
+	my $tall-elapsed = timed { parse($tall) };
+	ok $tall-elapsed < 10, "a five thousand row table lexed in {$tall-elapsed.round(0.01)}s";
+	is parse($tall).head.rows.elems, 5_000, 'and every row';
+
+	ok timed({ parse("a | b\n" x 5_000) }) < 10,
+		'five thousand lines that each look like a header and never find a delimiter';
+	ok timed({ parse(('a \| b ' x 5_000) ~ "\n|-|") }) < 10,
+		'and five thousand escaped pipes, which are one cell';
+};
+
+subtest 'hard breaks on a very long document' => {
+	plan 5;
+	my $doc = "some line of text\n" x 5_000;
+	my $elapsed = timed { parse($doc, :hard-breaks) };
+	ok $elapsed < 10, "five thousand hard-broken lines lexed in {$elapsed.round(0.01)}s";
+	my @inlines = parse($doc, :hard-breaks).head.inlines;
+	is @inlines.elems, 9_999, 'five thousand runs with a Break between each pair';
+	is @inlines.grep(Markdown::Lex::Break).elems, 4_999, 'one Break per newline';
+	is parse($doc, :hard-breaks).elems, 1, 'and still exactly one paragraph';
+	is parse($doc).head.inlines.elems, 1,
+		'while the default parse joins the lot into one span';
+};
+
 subtest 'markdown that means nothing to this module' => {
-	plan 6;
-	is text-of(parse('| a | b |')[0]), '| a | b |', 'a table row is literal';
+	plan 7;
+	is parse('| a | b |')[0].^name, 'Markdown::Lex::Para',
+		'a header row with no delimiter row under it is still a paragraph';
+	is text-of(parse('| a | b |')[0]), '| a | b |', 'and it keeps every character';
 	is text-of(parse('<div>html</div>')[0]), '<div>html</div>', 'so is HTML';
 	is text-of(parse('<https://example.com>')[0]), '<https://example.com>',
 		'and an autolink';
@@ -222,6 +260,7 @@ subtest 'the whole suite of storms, one document' => {
 		'-' x 500,
 		'~' x 500,
 		'_' x 500,
+		'|' x 500,
 		('a' x 5_000),
 		"```\n" ~ ('`' x 500);
 	my $elapsed = timed { parse($doc) };

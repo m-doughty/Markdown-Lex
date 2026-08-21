@@ -2,7 +2,7 @@ use Test;
 use lib 'lib';
 use Markdown::Lex;
 
-plan 14;
+plan 16;
 
 #| A document that uses every construct this module knows, plus several it does
 #| not, and ends mid-construct the way a half-arrived stream does.
@@ -32,24 +32,45 @@ my $TORTURE = q:to/END/;
 
 	## Closing ##
 
+	| Package | Version | Status |
+	|:--------|:-------:|-------:|
+	| selkie  | `0.13`  | **shipped** |
+	| sadna   | 0.2     | soon |
+
+	A passage of several lines
+	that a human typed on purpose
+	and would rather keep apart.
+
 	Trailing **unclosed and `open and [half](
 	END
 
 #| Everything the document put on the screen or into a link, in order: span
-#| text, link destinations, bullet markers, fence languages and fence lines.
-sub rendered($md --> Str) {
+#| text, link destinations, bullet markers, fence languages, fence lines and
+#| every cell of every table.
+sub rendered($md, *%opt --> Str) {
 	my @out;
-	for parse($md) -> $block {
+
+	sub take(@inlines) {
+		for @inlines -> $span {
+			@out.push: $span.text;
+			@out.push: $span.link if $span.link.defined;
+		}
+	}
+
+	for parse($md, |%opt) -> $block {
 		@out.push: $block.marker if $block ~~ Markdown::Lex::Bullet;
 		if $block ~~ Markdown::Lex::CodeFence {
 			@out.push: $block.lang // '';
 			@out.append: $block.lines;
 		}
-		else {
-			for ($block ~~ Markdown::Lex::Rule ?? () !! $block.inlines) -> $span {
-				@out.push: $span.text;
-				@out.push: $span.link if $span.link.defined;
+		elsif $block ~~ Markdown::Lex::Table {
+			take(.inlines) for $block.header;
+			for $block.rows -> @row {
+				take(.inlines) for @row;
 			}
+		}
+		elsif $block !~~ Markdown::Lex::Rule {
+			take($block.inlines);
 		}
 	}
 	@out.join(' ');
@@ -57,6 +78,17 @@ sub rendered($md --> Str) {
 
 #| The alphanumeric runs of a string, which is what "nothing was dropped" means.
 sub words(Str $s) { $s.comb(/ <+:L +:N>+ /).List }
+
+#| What is wrong with one list of spans, or an undefined Str. A Break is the one
+#| span allowed to be empty, and only ever under :hard-breaks.
+sub span-trouble(@inlines --> Str) {
+	for @inlines -> $span {
+		return 'not a Span: ' ~ $span.^name unless $span ~~ Markdown::Lex::Span;
+		next if $span ~~ Markdown::Lex::Break;
+		return 'empty span text' if $span.text eq '';
+	}
+	Str;
+}
 
 #| Every structural promise the module makes, checked on one parse.
 sub invariants(@blocks --> Str) {
@@ -69,16 +101,30 @@ sub invariants(@blocks --> Str) {
 			return 'closed is not a Bool' unless $block.closed ~~ Bool;
 			next;
 		}
+		if $block ~~ Markdown::Lex::Table {
+			return 'a table with no columns' unless $block.columns > 0;
+			return 'unknown alignment'
+				unless $block.alignments.all ~~ 'left' | 'center' | 'right';
+			for ($block.header, |$block.rows) -> @row {
+				return 'row is not as wide as the header'
+					unless @row.elems == $block.columns;
+				for @row -> $cell {
+					return 'not a Cell: ' ~ $cell.^name
+						unless $cell ~~ Markdown::Lex::Cell;
+					return 'in a cell: ' ~ $_ with span-trouble($cell.inlines);
+					return 'a Break inside a table cell'
+						if $cell.inlines.any ~~ Markdown::Lex::Break;
+				}
+			}
+			next;
+		}
 		next if $block ~~ Markdown::Lex::Rule;
 		return 'bad heading level: ' ~ $block.level
 			if $block ~~ Markdown::Lex::Heading && !(1 <= $block.level <= 6);
 		return 'bad bullet depth' if $block ~~ Markdown::Lex::Bullet && $block.depth < 0;
 		return 'bullet marker missing'
 			if $block ~~ Markdown::Lex::Bullet && $block.marker eq '';
-		for $block.inlines -> $span {
-			return 'not a Span: ' ~ $span.^name unless $span ~~ Markdown::Lex::Span;
-			return 'empty span text' if $span.text eq '';
-		}
+		return $_ with span-trouble($block.inlines);
 	}
 	'ok';
 }
@@ -171,8 +217,77 @@ subtest 'a half-typed bullet' => {
 	is parse('- item').head.inlines.head.text, 'item', 'then the rest';
 };
 
+subtest 'a table forming one character at a time' => {
+	plan 14;
+	my $doc = "| Name | Age |\n|:---|---:|\n| Bob | 4 |\n| Sue | 41 |\n";
+
+	my @bad;
+	my @lost;
+	for 0 .. $doc.chars -> $n {
+		my $prefix = $doc.substr(0, $n);
+		my $blocks = try parse($prefix);
+		unless $blocks.defined && $blocks ~~ List {
+			@bad.push: "$n: threw";
+			next;
+		}
+		my $why = invariants($blocks.List);
+		@bad.push: "$n: $why" unless $why eq 'ok';
+		@lost.push: $n unless words(rendered($prefix)) eqv words($prefix);
+	}
+	is-deeply @bad, [], "all {$doc.chars + 1} prefixes of a table are valid documents";
+	is-deeply @lost, [], 'and not one of them loses a word';
+
+	sub kind($md) { parse($md).head.^name.subst('Markdown::Lex::', '') }
+	is kind('| Name'), 'Para', 'a header row on its own is a paragraph';
+	is kind("| Name | Age |"), 'Para', 'still one when the row is complete';
+	is kind("| Name | Age |\n"), 'Para', 'and when its newline arrives';
+	is kind("| Name | Age |\n|:---"), 'Para', 'a half-typed delimiter row does not do it';
+	is kind("| Name | Age |\n|:---|"), 'Para',
+		'nor does a complete one of the wrong width';
+	is parse("| Name | Age |\n|:---|").head.inlines.map(*.text).join,
+		'| Name | Age | |:---|', 'which is one paragraph of both lines, verbatim';
+	is kind("| Name | Age |\n|:---|-"), 'Table', 'the second column makes it a table';
+	is parse("| Name | Age |\n|:---|-").head.rows.elems, 0, 'with no rows yet';
+	is parse("| Name | Age |\n|:---|---:|\n| Bob | 4 |").head.rows.elems, 1,
+		'then one row';
+	is parse($doc).head.rows.elems, 2, 'then two';
+
+	# The point of the whole exercise: a row already on the screen never moves.
+	sub row-text($md, $r) {
+		parse($md).head.rows[$r].map({ .inlines.map(*.text).join }).join('/');
+	}
+	is row-text("| Name | Age |\n|:---|---:|\n| Bob | 4 |", 0), 'Bob/4',
+		'the first row reads the same the moment it lands';
+	is row-text($doc, 0), 'Bob/4', 'and still does once the second one has too';
+};
+
+subtest 'every prefix is stable under :hard-breaks too' => {
+	plan 4;
+	my @bad;
+	my @lost;
+	for 0 .. $TORTURE.chars -> $n {
+		my $prefix = $TORTURE.substr(0, $n);
+		my $blocks = try parse($prefix, :hard-breaks);
+		unless $blocks.defined && $blocks ~~ List {
+			@bad.push: "$n: threw";
+			next;
+		}
+		my $why = invariants($blocks.List);
+		@bad.push: "$n: $why" unless $why eq 'ok';
+		@lost.push: $n unless words(rendered($prefix, :hard-breaks)) eqv words($prefix);
+	}
+	is-deeply @bad, [], 'the option changes nothing about totality';
+	is-deeply @lost, [], 'nor about keeping every word on the screen';
+
+	my $passage = "A passage of several lines\nthat a human typed on purpose\n";
+	is parse($passage, :hard-breaks).head.inlines.grep(Markdown::Lex::Break).elems, 1,
+		'the multi-line passage keeps its newline as a Break';
+	is parse($passage).head.inlines.grep(Markdown::Lex::Break).elems, 0,
+		'and loses it again with the option off';
+};
+
 subtest 'CRLF line endings' => {
-	plan 5;
+	plan 8;
 	is-deeply parse("# a\r\n\r\nb").map(*.gist).List, parse("# a\n\nb").map(*.gist).List,
 		'a CRLF document lexes exactly like its LF twin';
 	is parse("line one\r\nline two").head.inlines.head.text, 'line one line two',
@@ -181,6 +296,15 @@ subtest 'CRLF line endings' => {
 		'and fences close across CRLF';
 	is parse("- a\r\n- b").elems, 2, 'two bullets, not one';
 	ok parse("# heading\r\n").head ~~ Markdown::Lex::Heading, 'a trailing CRLF is fine';
+	is-deeply parse("| a | b |\r\n|-|-|\r\n| 1 | 2 |\r\n").map(*.gist).List,
+		parse("| a | b |\n|-|-|\n| 1 | 2 |\n").map(*.gist).List,
+		'a CRLF table lexes like its LF twin, CRLF being one grapheme and all';
+	is-deeply parse("| a | b |\r\n|-|-|\r\n| 1 | 2 |").head.rows[0]
+			.map({ .inlines.map(*.text).join }).List,
+		('1', '2'), 'and no carriage return is left inside a cell';
+	is-deeply parse("one\r\ntwo\r\nthree", :hard-breaks).head.inlines.map(*.gist).List,
+		('Span("one")', 'Break', 'Span("two")', 'Break', 'Span("three")'),
+		'a CRLF is one hard break, not two';
 };
 
 subtest 'lone carriage returns' => {

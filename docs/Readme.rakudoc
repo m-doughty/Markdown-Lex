@@ -70,13 +70,30 @@ Markdown::Lex::CodeFence    | C<Str $.lang>, C<@.lines>, C<Bool:D $.closed>
 Markdown::Lex::Bullet       | C<Int:D $.depth> (0-based), C<Str:D $.marker>, C<@.inlines>
 Markdown::Lex::Quote        | C<@.inlines>
 Markdown::Lex::Rule         | (none)
+Markdown::Lex::Table        | C<@.alignments>, C<@.header>, C<@.rows>, C<.columns>
 
 =end table
 
-All six are immutable, all six are a C<Markdown::Lex::Block>, and all six have a
-C<.gist> worth printing. C<use Markdown::Lex;> exports one symbol — C<parse> —
-and the classes are reachable fully qualified, which is what a C<given>/C<when>
-wants anyway.
+All seven are immutable, all seven are a C<Markdown::Lex::Block>, and all seven
+have a C<.gist> worth printing. C<use Markdown::Lex;> exports one symbol —
+C<parse> — and the classes are reachable fully qualified, which is what a
+C<given>/C<when> wants anyway.
+
+A table's cells are C<Markdown::Lex::Cell>, which holds one cell's C<@.inlines>
+and nothing else — the same flat spans a paragraph has, so a renderer draws a
+cell with the code it already has:
+
+=begin code :lang<raku>
+my $table = parse("| Name | Age |\n|:-----|----:|\n| Bob | 4 |").head;
+
+$table.columns;                          # 2
+$table.alignments;                       # ("left", "right")
+$table.rows[0][0].inlines».text.join;    # "Bob"
+=end code
+
+A table needs its delimiter row before it is a table: until that second line
+arrives the header row is an ordinary paragraph, which is what keeps a table
+that is still being typed from flickering in and out of existence.
 
 =head2 The spans
 
@@ -108,23 +125,38 @@ renderer can loop over C<@.inlines> with no defensive checks at all.
 
 ATX headings, fenced code (backticks or tildes, with an info word), bullets
 (C<->/C<*>/C<+> and ordinals, with a depth taken from the indentation), block
-quotes, thematic breaks, and paragraphs that merge their soft line breaks into
-spaces. Inline: code spans, C<**bold**>, C<*italic*>, C<_italic_>, C<__bold__>,
-C<***both***> and C<[text](destination)>.
+quotes, thematic breaks, GFM pipe tables, and paragraphs that merge their soft
+line breaks into spaces. Inline: code spans, C<**bold**>, C<*italic*>,
+C<_italic_>, C<__bold__>, C<***both***> and C<[text](destination)>.
 
 Emphasis follows CommonMark's delimiter-run rules closely enough that the cases
 which bite in practice come out right — C<snake_case_name> is not italic,
 C<5 * 3 * 2> is arithmetic, C<*a **b** c*> nests, and a leftover delimiter is
 literal text rather than a swallowed one.
 
+=head2 One option
+
+=begin code :lang<raku>
+parse("one\ntwo").head.inlines;                # Span("one two")
+parse("one\ntwo", :hard-breaks).head.inlines;  # Span("one") Break Span("two")
+=end code
+
+C<:hard-breaks> is for drawing text a human typed, where the newlines are where
+they are on purpose: each one becomes a zero-text C<Markdown::Lex::Break> span
+instead of a space. It is off by default and changes nothing else. Under it each
+line is lexed on its own, so emphasis does not reach across a newline — a
+divergence from GFM that the module's Pod argues for at length.
+
 =head2 What it does not lex
 
-Setext headings, indented code blocks, tables, images, raw HTML, autolinks,
-footnotes, reference links, hard line breaks and backslash escapes. Nested block
-structure is out too: C<Bullet.depth> is the only nesting a consumer gets.
+Setext headings, indented code blocks, images, raw HTML, autolinks, footnotes,
+reference links, hard line breaks written as two trailing spaces, and backslash
+escapes bar C<\|> in a table row. Nested block structure is out too:
+C<Bullet.depth> is the only nesting a consumer gets.
 
 Every one of them degrades to literal text, which is this module's only failure
-mode. Nothing is ever dropped.
+mode. Nothing is ever dropped — with one documented exception, GFM's rule that a
+table row wider than its own header loses the extra cells.
 
 The full list of divergences, with reasons, is in the module's own Pod:
 C<raku --doc lib/Markdown/Lex.rakumod>, or just open the file — it opens with
